@@ -336,10 +336,17 @@ def payment_requirements(resource_url: str) -> dict:
 
 
 def payment_requirements_all(resource_url: str) -> list:
-    """Both rails, in the order offered to buyers: Solana first, Base second."""
+    """Both rails, in the order offered to buyers: Base first, Solana second.
+
+    Base MUST be first: PayAPI Market's probe rejects the listing with
+    code "solana_first" if the Base accept is not accepts[0]
+    ("Base is in this challenge, but it is not first"). The order is
+    presentation only — payment routing picks the entry matching
+    paymentPayload.network, so the Solana flow is unaffected.
+    """
     return [
-        payment_requirements_solana(resource_url),
         payment_requirements_base(resource_url),
+        payment_requirements_solana(resource_url),
     ]
 
 
@@ -399,10 +406,11 @@ def payment_requirements_v2_base(resource_url: str) -> dict:
 
 
 def payment_requirements_v2_all(resource_url: str) -> list:
-    """Both rails in v2 form: Solana first, Base second."""
+    """Both rails in v2 form: Base first, Solana second (same order as v1,
+    so PayAPI-style probes that read the v2 header see Base first too)."""
     return [
-        payment_requirements_v2_solana(resource_url),
         payment_requirements_v2_base(resource_url),
+        payment_requirements_v2_solana(resource_url),
     ]
 
 
@@ -1155,10 +1163,19 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 # Route by the network of the requirements the client
                 # accepted (PaymentPayload.accepted.network, CAIP-2).
+                # CAIP-2 ids are case-sensitive: the Solana genesis hash
+                # is base58 ("5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp"), so the
+                # network must NOT be lowercased before matching (that
+                # bug routed every v2 Solana payment to "unsupported
+                # payment network"). Exact match first; a case-insensitive
+                # fallback is kept only because settlement uses OUR
+                # canonical requirements object, never the client's copy.
                 accepted = payment_payload.get("accepted") or {}
-                network = str(accepted.get("network") or "").lower()
+                network = str(accepted.get("network") or "")
                 matched = next(
-                    (r for r in all_requirements_v2 if r["network"] == network),
+                    (r for r in all_requirements_v2
+                     if r["network"] == network
+                     or r["network"].lower() == network.lower()),
                     None,
                 )
                 if matched is None:

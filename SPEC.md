@@ -22,10 +22,18 @@ or on Base** (buyer's choice; same price on both rails):
 |---|---|---|
 | `GET /v1/crypto/price?symbol=BTC` | $0.002 | 2,000 |
 | `GET /v1/crypto/price?symbol=ETH` | $0.002 | 2,000 |
-| `GET /v1/stocks/quote?symbol=SPY` | $0.005 | 5,000 |
-| `GET /v1/memecoins/top` | $0.010 | 10,000 |
+| `GET /v1/stocks/price?symbol=SPY` | $0.002 | 2,000 |
+| `GET /v1/memecoin/top` | $0.002 | 2,000 |
 | `GET /v1/market/fear-greed` | $0.002 | 2,000 |
-| `GET /v1/market/overview` | $0.020 | 20,000 |
+| `GET /v1/market/overview` | — | — |
+
+All four live endpoints cost the same $0.002 USDC per query. (The
+earlier draft priced stocks at $0.005 and memecoins at $0.010 — those
+were never built at those prices; TRACK A on 2026-12-12 built all
+three new endpoints at $0.002, same as crypto. The planned paths also
+changed: `/v1/stocks/quote` → `/v1/stocks/price`,
+`/v1/memecoins/top` → `/v1/memecoin/top`. `/v1/market/overview`
+is still not built.)
 
 Receiving wallets (public addresses, given by the owner on 2026-12-12):
 
@@ -598,6 +606,44 @@ market-data feed). All of those are deployment work, listed below.
 - Cache: second `fetch_live_price("ETH")` within 45 s made 0 new HTTP calls.
 - Real CoinGecko primary still works (BTC 47,687 $).
 
+### TRACK A — three new paid endpoints, tested locally 2026-12-12 ~13:45 CET (no funds moved)
+
+`server.py` on port 4044 + test script `/tmp/test_track_a.py`
+(29 checks, all passed; the script is ephemeral, not in the repo):
+- `/health` → 200, lists all four paid endpoints.
+- Each new endpoint without payment → 402, v1 body Base first
+  (`base`, `solana`, `maxAmountRequired: "2000"`, Base asset
+  `...A02913`), `outputSchema` with `input` + `output` on both
+  entries; `PAYMENT-REQUIRED` header decodes to v2
+  (`x402Version: 2`, accepts `eip155:8453` then
+  `solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp`, `amount: "2000"`),
+  resource description matches the endpoint.
+- Bogus v1 `X-PAYMENT` on stocks → 402; bogus v2
+  `PAYMENT-SIGNATURE` on memecoin → 402; bogus v1 on fear-greed →
+  402 (all reach the live PayAI facilitator at verify; no data
+  served, no payment taken).
+- Unknown stock symbol → 400 with the supported list
+  (`AAPL, AMZN, META, MSFT, NVDA, QQQ, SPY, TSLA`); missing symbol
+  → 400.
+- `/openapi.json` → 200, all four paid paths + new schemas
+  (`StockPriceResponse`, `MemecoinTopResponse`,
+  `FearGreedResponse`); `/.well-known/x402` → 200, `resources` and
+  `endpoints` list all four.
+- Crypto regression: no payment → 402 (Base first), unknown symbol
+  → 400. Unknown path → 404.
+- Feeds verified live in-process (real data, no payment): all 8
+  stock symbols return prices via Yahoo (AAPL 338.65, -0.81%,
+  `market_open: false` — Saturday); top memecoin Dogecoin
+  (0.04768 $, +1.03%, volume ~314.8M $); Fear & Greed 7,
+  "Extreme Fear". Cache: second AAPL fetch within 45 s made no new
+  HTTP call.
+- Bug found and fixed during testing: the stock 24h change first
+  used `meta.chartPreviousClose` (stale 345.87 → wrong -2.09%); it
+  now uses the last two closes in the 5-day series (-0.81%,
+  matching Yahoo's own percent). Stooq CSV times out from this VM
+  (curl exit 28, twice) and is not used.
+- `settled.json` unchanged by the tests.
+
 ### Buyer client, tested 2026-12-12 ~13:00 CET (no funds moved)
 
 - `buyer.py --dry-run` → 402 parsed, canonical 3-instruction tx built
@@ -696,7 +742,7 @@ market-data feed). All of those are deployment work, listed below.
    it automatically.
    **Not done — blocked, see §12.**
 
-## 12. Listing status — x402scan REFUSED, PayAPI still blocked (2026-12-12 ~13:15 CET)
+## 12. Listing status — x402scan LISTED, PayAPI LISTED (pending review) (2026-12-12 ~13:22 CET)
 
 - **x402scan (`https://www.x402scan.com/resources/register`)** — first
   submission was **refused with "No discovery document found"**: the
@@ -721,6 +767,23 @@ market-data feed). All of those are deployment work, listed below.
   `server.py` (code only, tested locally, not yet deployed — see §3.5
   and §7): dual-stack v1+v2, `PAYMENT-REQUIRED` header carrying the v2
   `PaymentRequired` object, input/output schemas on both v2 accepts
+  entries. **LISTED 2026-12-12 ~13:19 CET:** after the v2 server was
+  deployed on Render (commit 035598b, verified live: 402 with v1 body +
+  v2 `PAYMENT-REQUIRED` header, input/output schemas present), the
+  resubmission to x402scan's `public.resources.register` returned
+  `success:true`. Resource ID `ea95e5ba-c4ba-4c47-9af0-ee58f9b13941`,
+  origin ID `6e52751b-a127-4bc2-9caf-126dd8e89e2b`, x402Version 2, two
+  accepts (Solana payTo `wSUN…`, Base payTo `0x5101…` with the corrected
+  asset `…A02913`), discovery via openapi (4 resources found). Confirmed
+  live afterwards with x402scan's own `public.resources.checkRegistered`:
+  `registered: ["https://agentpay-x402-solana.onrender.com/v1/crypto/price"]`,
+  `unregistered: []`. Two non-blocking warnings remain
+  (`SCHEMA_INPUT_MISSING` / `SCHEMA_OUTPUT_MISSING` at
+  `extensions.bazaar.schema.properties`, severity error) — registration
+  succeeded despite them. Note: no static detail-page URL could be
+  resolved (the site renders client-side; curl gets 404 on
+  `/resources/<id>`); the listing is browsable at
+  https://www.x402scan.com/all and the home page.
   entries. Remaining: push to GitHub → Render redeploy → verify the
   live 402 carries the v2 header → resubmit the endpoint URL.
 - **PayAPI Market (`https://payapi.market/list`)** — its own page states:
@@ -763,9 +826,22 @@ market-data feed). All of those are deployment work, listed below.
   `['eip155:8453', 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp']`,
   `/.well-known/x402` order `['base', 'solana']`, health 200. The
   order is presentation only — payment routing picks the entry matching
-  `paymentPayload.network`. Remaining: push the reordered `server.py`
-  → Render redeploy → verify the live 402 shows Base first → resubmit
-  via `POST /api/agent/submit-listing` (paid URL + ciocan666@gmail.com).
+  `paymentPayload.network`.
+  **Update 2026-12-12 ~13:22 CET — LISTED (pending review):** the reordered
+  code was pushed (commit 78d344b) and redeployed on Render (Live 13:21
+  CET); live 402 verified accepts[0]=base (asset `...A02913`,
+  extra.name "USD Coin"), accepts[1]=solana. Resubmission via
+  `POST /api/agent/submit-listing` returned HTTP 200, `ok: true`,
+  **listing ID `a0fa1f97-6254-4da8-9c9d-65ad4940fd88`, status
+  `pending_review`**, name "Live crypto price in USD - AgentPay
+  Markets", category Finance, network base, price 0.002 USDC, provider
+  ID `b36cec29-da60-4ebd-ad04-a87590812e66`. Triage auto-passed and a
+  confirmation email was sent to ciocan666@gmail.com. Next: PayAPI will
+  test the API with a real paid call (up to $0.10 USDC on Base); if it
+  succeeds, the listing gets a settlement-verified badge and appears in
+  the marketplace. Caveat from triage (info level): "No Solana payout
+  address is on record for this provider, so the Solana rail is shown
+  but cannot be tested yet" — PayAPI recorded only the Base payTo.
 - **Agentic.Market / Bazaar** — indexes automatically after the first
   settled mainnet payment through a facilitator. That requires the
   facilitator-path test (step 4 above) to pass first. See §3.4 for how
@@ -774,6 +850,26 @@ market-data feed). All of those are deployment work, listed below.
   settles neither Solana mainnet nor Base mainnet today, so Coinbase
   Bazaar indexing is not achievable right now; PayAI's catalog is the
   realistic one (PayAI lists `bazaar` in its `/supported` extensions).
+- **TRACK C discovery sweep (2026-12-12 ~13:30 CET, full record in
+  `DISCOVERY.md`) — 3 new listings, 1 pending, 1 blocked:** 402 Index:
+  registered, pending review, service ID
+  `4b66d48b-0b34-4595-8197-8aeb0ced8e8c` (its live probe verified the v2
+  402 on both rails). Agent402: `listed: true`, `routable: true`,
+  `health: 1`, 1 tool. x402dash: registered, `verified: true`
+  (endpoint ID `agentpay-x402-solana.onrender.com/v1/crypto/price?symbol=BTC`).
+  Rooms by Aurmada: listing created, slug `agentpay-markets`, status
+  `pending` staff review — its auto-check misread the service as an MCP
+  server (trust 15/100); page
+  https://rooms.aurmada.com/agents/agentpay-markets. YourAITools:
+  auto-REJECTED — its probe hits the bare path `/v1/crypto/price` and
+  gets 400 (no `?symbol=`), not 402; resubmission is impossible until
+  the server answers 402 before validating the symbol (see §13 row 9).
+  Not submitted: x402-trust.com (JS form, needs a browser agent),
+  awesome-x402 lists (needs a GitHub PR in the user's name), PayAI
+  catalog / Agentic.Market / autonomo.fun / x402-list (automatic from
+  settlements — no action). Not applicable: MCP directories (no MCP
+  server exists). Skipped as paid: Ontario Protocol, RapidAPI,
+  x402.direct search. $0 spent, no accounts created, no keys used.
 
 ## 13. What remains for 100% — with who must do each
 
@@ -782,15 +878,96 @@ market-data feed). All of those are deployment work, listed below.
 | 1 | Durable hosting: free Render account (once, in the browser), deploy `server.py` there, stable domain + TLS | Owner (creates the account); Muse deploys | **Done 2026-12-12** — live at `https://agentpay-x402-solana.onrender.com` |
 | 2 | Funded mainnet buyer run: a buyer keypair with ≥ 0.002 USDC pays via `buyer.py` and gets HTTP 200 (facilitator path) | Owner (funds the test keypair from his own wallet; Muse runs the client) | **Done 2026-12-12 ~13:01 CET** — HTTP 200, live BTC 47,640.19 $ via the Binance fallback, settled_tx `3z6CdGs6CyVHFY8xrXYqBPzGYZizHmB5hLbYPCWPV6PLAtdRR2AZTg9CkLK2g8nRHw27rSR7bd1jHkeLJF39kuZ3` (verified on-chain: buyer 0.006 → 0.004 USDC, owner +0.002). Buyer has 0.004 USDC left (2 queries) — do not waste them. |
 | 2b | Funded mainnet buyer run (Base): a Base buyer wallet with ≥ 0.002 USDC (+ a little ETH for safety) pays via an EIP-3009 x402 client and gets HTTP 200 | Owner (funds a Base test wallet from his own wallet; Muse runs the client) | **Not started — no funded Base buyer exists.** The server side is done in code (not yet deployed). The facilitator pays the settlement gas, so the buyer needs no ETH to pay — a small ETH balance is only a safety net. No Base buyer client script exists yet (`buyer.py` is Solana-only). |
-| 3 | List on x402scan after (1) | Muse | **Resubmitted 2026-12-12 ~14:05 CET — refused again**: discovery doc now passes, but x402scan requires **x402 v2** (server speaks v1). **Update ~13:15 CET: the v2 upgrade is done in code** (dual-stack v1+v2, `PAYMENT-REQUIRED` header, input/output schemas — see §3.5, tested locally §7). **Remaining: push → Render redeploy → verify the live 402 carries the v2 header → resubmit.** |
+| 3 | List on x402scan after (1) | Muse | **DONE 2026-12-12 ~13:19 CET — LISTED.** After the v2 server was deployed on Render (commit 035598b), resubmission returned `success:true`: resource ID `ea95e5ba-c4ba-4c47-9af0-ee58f9b13941`, origin ID `6e52751b-a127-4bc2-9caf-126dd8e89e2b`, x402Version 2, two accepts (Solana + Base with the corrected asset `…A02913`). Confirmed live via x402scan's own `checkRegistered`: resource in `registered`, `unregistered: []`. Two non-blocking bazaar-schema warnings remain. Browse at https://www.x402scan.com/all. |
 | 3b | Funded v2 buyer run: a v2-capable buyer pays 0.002 USDC via `PAYMENT-SIGNATURE` (either rail) and gets HTTP 200 | Muse (builds/adapts a v2 buyer client); owner funds it if a new test wallet is needed | **Not started — no v2 buyer client exists yet** (`buyer.py` is v1-only). The v2 verify path is proven to reach the live PayAI facilitator (bogus v2 payloads return its own `invalidReason`, §7); a real v2 settlement is unproven. The reference x402 SDKs speak v2 natively. |
-| 4 | List on PayAPI Market after (1) + a Base rail (owner's 0x address) | Owner (0x address); Muse submits | **Base rail done in code 2026-12-12** (address `0x5101fcdb7f9b13674b582a0ea622652783121873`, `extra.name` exactly `"USD Coin"`); **the Base USDC asset address in the code was WRONG (`...029029`, no contract on Base) and is now corrected to the canonical `...A02913` (verified on-chain, see §7)**. **Resubmitted 2026-12-12 ~13:20 CET with the corrected code live — refused again, NEW reason `solana_first`:** PayAPI requires the Base accept to be `accepts[0]`. **Fix done in code (not yet deployed):** `server.py` now returns Base first, Solana second (v1 body, v2 header, `/.well-known/x402`), tested locally. **Remaining: push → Render redeploy → verify live 402 shows Base first → resubmit.** |
+| 4 | List on PayAPI Market after (1) + a Base rail (owner's 0x address) | Owner (0x address); Muse submits | **DONE 2026-12-12 ~13:22 CET — LISTED, status `pending_review`.** Base rail done (address `0x5101fcdb7f9b13674b582a0ea622652783121873`, `extra.name` exactly `"USD Coin"`); the Base USDC asset address was WRONG (`...029029`, no contract on Base) and corrected to the canonical `...A02913` (verified on-chain); the `solana_first` refusal (Base must be accepts[0]) was fixed by reordering Base first, deployed (commit 78d344b, Render Live 13:21 CET). Resubmission returned HTTP 200, listing ID `a0fa1f97-6254-4da8-9c9d-65ad4940fd88`, provider ID `b36cec29-da60-4ebd-ad04-a87590812e66`, triage auto-passed. Next: PayAPI tests the API with a real paid call (up to $0.10 USDC on Base); if it succeeds, the listing gets a settlement-verified badge and appears in the marketplace. Caveat: triage notes no Solana payout address is on record, so the Solana rail is shown but cannot be tested by PayAPI yet. |
 | 4b | Bazaar indexing (PayAI catalog) after the first settled payment carrying the bazaar extension | Automatic, once a payment settles | **Not started** — needs a settled payment through PayAI with the extension echoed (see §3.4). Coinbase Bazaar is **not achievable now** (CDP facilitator settles no mainnet rail). |
 | 5 | First real agent buyer (organic discovery) | Market — cannot be forced | After (2)+(3) |
+| 6 | **New endpoints (TRACK A, 2026-12-12): push `server.py` + `SPEC.md` to GitHub → Render redeploy → verify live 402s on `/v1/stocks/price`, `/v1/memecoin/top`, `/v1/market/fear-greed` (Base first, correct schemas)** | Muse (push); Render auto-deploys | **Code done + tested locally (29/29 checks, §7, §14); NOT pushed, NOT deployed.** |
+| 7 | Re-submit / refresh the x402scan + PayAPI Market listings so the three new endpoints are discoverable (x402scan lists only the crypto resource today; PayAPI lists only the crypto endpoint, pending_review) | Muse | **Not started — blocked on (6).** A funded paid query on a new endpoint (0.002 USDC) is also still unproven. |
+| 8 | TRACK C discovery sweep (2026-12-12 ~13:30 CET): 402 Index, Agent402, x402dash, Rooms, YourAITools | Muse | **Done — 3 listed, 1 pending, 1 blocked.** 402 Index registered pending review (`4b66d48b-0b34-4595-8197-8aeb0ced8e8c`); Agent402 listed + routable, health 1; x402dash registered, verified true; Rooms listing created, pending staff review (auto-check misread it as MCP). YourAITools auto-rejected — see (9). Full record: `DISCOVERY.md`. $0 spent, no accounts, no keys. |
+| 9 | Server fix: `GET /v1/crypto/price` with no `?symbol=` must return 402, not 400 (directory probes hit the bare path) | Muse (code); needs deploy | **Not done.** Blocks the YourAITools re-submission (their manifest path forbids `?`, so the probe always hits the bare path). Fix: answer the 402 challenge before validating the symbol, or default a missing symbol to BTC. Then re-submit to YourAITools free API. |
 
 Nothing above needs the owner's seed phrase or private key, and no step
 spends the owner's money except the 0.002 USDC test payment in (2),
 which lands in his own receiving address.
+
+## 14. New paid endpoints — TRACK A (2026-12-12, code only, NOT yet deployed)
+
+Three new paid endpoints added to `server.py`, all **$0.002 USDC per
+query (2,000 base units)**, same dual-stack v1+v2 402 (Base first,
+Solana second), same verify → fetch → settle order (a failed feed
+returns 503 and takes no payment), same 45 s cache pattern with a
+separate cache key per endpoint. Tested locally (port 4044, 29 checks,
+all passed — see §7); **not pushed to GitHub, not on Render yet**.
+
+| Endpoint | Source (verified live 2026-12-12 from this VM) | Returns |
+|---|---|---|
+| `GET /v1/stocks/price?symbol=AAPL` | Yahoo Finance chart API (`query1`/`query2.finance.yahoo.com/v8/finance/chart/<SYM>?range=5d&interval=1d`), no key. **Stooq CSV was tried first and times out from this VM (curl exit 28, twice) — NOT used.** | `symbol`, `price_usd`, `change_24h_pct`, `market_open` (bool), `as_of` (regularMarketTime), `source: "yahoo"`, `fetched_at`, `payment` |
+| `GET /v1/memecoin/top` | CoinGecko `coins/markets?category=meme-token&order=volume_desc&per_page=1` (no key) | `name`, `symbol`, `price_usd`, `change_24h_pct`, `volume_24h_usd`, `source: "coingecko"`, `fetched_at`, `payment` |
+| `GET /v1/market/fear-greed` | `https://api.alternative.me/fng/?limit=1` (no key) | `value` (0-100), `label` (e.g. `"Extreme Fear"`), `timestamp`, `source: "alternative.me"`, `fetched_at`, `payment` |
+
+Stocks details:
+- Supported symbols (minimum): `SPY, QQQ, AAPL, NVDA, TSLA, MSFT,
+  AMZN, META`. Unknown symbol → 400 with the supported list (same as
+  crypto) — never an invented price.
+- Outside US market hours the price returned is the **last close** and
+  `market_open` is `false` (computed from
+  `currentTradingPeriod.regular` start/end vs now); the response says
+  so via `market_open` + `as_of`. Live check 2026-12-12 ~13:45 CET
+  (Saturday, market closed): AAPL 338.65 $, `market_open: false`,
+  `as_of` = Fri 2026-12-11 21:00 UTC (16:00 EST close).
+- 24h change is computed from the last two closes in the returned
+  5-day series (AAPL Fri 338.65 vs Thu 341.43 = **-0.81%**, matching
+  Yahoo's own `regularMarketChangePercent`). **Bug found and fixed
+  during testing:** `meta.chartPreviousClose` (345.87) is stale — it
+  matches no close in the window — and gave a wrong -2.09%. It is
+  only a last-resort fallback now (after Yahoo's own percent).
+- All 8 symbols verified live returning real prices (AAPL 338.65,
+  SPY 705.29, QQQ 640.57, NVDA 127.53, TSLA 349.17, MSFT 439.91,
+  AMZN 252.39, META 687.34 — all `market_open: false`, Saturday).
+
+Memecoin / Fear & Greed details:
+- Live check 2026-12-12: top memecoin = **Dogecoin** (DOGE,
+  0.04768 $, +1.03%, volume ~314.8M $); Fear & Greed = **7,
+  "Extreme Fear"**.
+- No parameters; no symbol validation needed.
+
+Discovery: all three are listed in `/openapi.json` (paths + new
+schemas `StockPriceResponse`, `MemecoinTopResponse`,
+`FearGreedResponse`, version bumped to 0.4.0) and in
+`/.well-known/x402` (`resources` + `endpoints` arrays, each with its
+own `accepts`/`acceptsV2`/`paymentRequiredV2`, Base first). Each
+endpoint's 402 carries its own description and input/output schemas
+(v1 body + v2 `PAYMENT-REQUIRED` header). `/health` lists all four
+paid endpoints. The shared paid flow was refactored into
+`Handler._handle_paid()` — the crypto endpoint uses the same code
+path as before (regression-tested: 402 without payment, 400 unknown
+symbol, bogus v1/v2 payments → 402).
+
+**Proven (local, no funds moved):** all three feeds return real live
+data; 402 terms + schemas correct on all three (v1 Base first, v2
+header decodes, amount "2000"); bogus v1/v2 payments → 402; unknown
+stock symbol → 400; discovery docs list all four endpoints; crypto
+regression OK; `settled.json` unchanged by the tests.
+**Bare-path 402 fix (coordinator, 2026-12-12, code only, NOT yet
+deployed):** `GET /v1/crypto/price` and `/v1/stocks/price` with no
+`?symbol=` used to answer 400, which made YourAITools auto-reject the
+listing (its probe hits the bare path and expects a 402). A missing
+symbol now defaults to BTC (crypto) / SPY (stocks) and returns the
+402 for that resource; a symbol that IS given but unknown still gets
+400. Tested locally (port 4045): bare crypto → 402
+(`?symbol=BTC`, Base first), bare stocks → 402 (`?symbol=SPY`),
+unknown symbol → 400, memecoin/fear-greed → 402, health/openapi/
+well-known → 200. After deploy, re-submit to YourAITools (free API;
+first submission `sub_6j55tmhwuw` was rejected and is dead — a fresh
+submission is needed; see DISCOVERY.md).
+**Unproven:** a real funded paid query on any new endpoint (needs a
+buyer with 0.002 USDC, same as the crypto test in §8 step 4); the
+new endpoints are not listed anywhere yet — x402scan already lists
+only the crypto resource, PayAPI lists only the crypto endpoint
+(pending_review). After deploy, re-submit / refresh both listings so
+the new endpoints are discoverable (see §13 rows 6–7).
 
 ## 9. Fallbacks if Solana x402 does not work out
 

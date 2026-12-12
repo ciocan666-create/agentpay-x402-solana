@@ -16,6 +16,14 @@ What it does
     {"x402Version": 2, "resource": {...}, "accepts": [...]} — the same
     two rails in v2 form (CAIP-2 networks, "amount" instead of
     "maxAmountRequired", input/output schemas).
+* Three more paid endpoints, same price (0.002 USDC), same 402 shape,
+  same verify -> fetch -> settle order (added 2026-12-12, TRACK A):
+  GET /v1/stocks/price?symbol=AAPL (live US stock price, Yahoo Finance
+  chart API — Stooq times out from this VM, see fetch_live_stock),
+  GET /v1/memecoin/top (top memecoin by 24h volume, CoinGecko
+  coins/markets category meme-token), GET /v1/market/fear-greed
+  (Crypto Fear & Greed index, api.alternative.me). All three are
+  listed in /openapi.json and /.well-known/x402.
   v2 payments arrive in the PAYMENT-SIGNATURE header and are verified /
   settled through the PayAI facilitator's v2 calls (PayAI lists v2
   exact on solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp AND eip155:8453 —
@@ -167,6 +175,27 @@ BINANCE_SYMBOLS = {
 }
 BINANCE_HOSTS = ["https://api.binance.com", "https://api.binance.us"]
 
+# --- Stocks (added 2026-12-12, TRACK A) ---
+# US stock symbols served by /v1/stocks/price. Unknown symbols get a 400 —
+# never an invented price.
+STOCK_SYMBOLS = {"SPY", "QQQ", "AAPL", "NVDA", "TSLA", "MSFT", "AMZN", "META"}
+# Source: Yahoo Finance chart API (public, no key) — verified live from
+# this VM 2026-12-12 (AAPL 338.65 $, regularMarketPrice +
+# chartPreviousClose + currentTradingPeriod). Stooq CSV
+# (https://stooq.com/q/l/?s=aapl.us&f=sd2t2ohlcv&h&e=csv) was tried
+# first and TIMES OUT from this VM (curl exit 28, twice, 10-15 s) — it
+# is NOT used; do not re-add it without re-verifying it responds.
+# query1 and query2 are the same API on two hosts (fallback if one fails).
+YAHOO_HOSTS = ["https://query1.finance.yahoo.com", "https://query2.finance.yahoo.com"]
+
+# --- Memecoin + Fear & Greed (added 2026-12-12, TRACK A) ---
+# Top memecoin: CoinGecko coins/markets, category meme-token, sorted by
+# 24h volume — verified live 2026-12-12 (DOGE top, volume ~313M $).
+COINGECKO_MARKETS = "https://api.coingecko.com/api/v3/coins/markets"
+# Fear & Greed: api.alternative.me/fng — verified live 2026-12-12
+# (value 7, "Extreme Fear").
+FEAR_GREED_URL = "https://api.alternative.me/fng/?limit=1"
+
 # Short in-memory price cache: repeated queries inside the TTL reuse the
 # last fetched price instead of hammering the free feeds. CoinGecko
 # rate-limits aggressively — HTTP 429 caused two real paid queries to
@@ -220,16 +249,161 @@ _load_settled()
 # Helpers
 # --------------------------------------------------------------------------
 
-def bazaar_output_schema(symbol: str) -> dict:
+def _endpoint_from_resource(resource_url: str) -> str:
+    """Which paid endpoint a resource URL names: crypto | stocks |
+    memecoin | fear-greed. Drives the 402 description and schemas."""
+    path = urllib.parse.urlparse(resource_url).path
+    if path.startswith("/v1/stocks/price"):
+        return "stocks"
+    if path.startswith("/v1/memecoin/top"):
+        return "memecoin"
+    if path.startswith("/v1/market/fear-greed"):
+        return "fear-greed"
+    return "crypto"
+
+
+ENDPOINT_DESCRIPTIONS = {
+    "crypto": "Live crypto price in USD — AgentPay Markets",
+    "stocks": "Live US stock price in USD — AgentPay Markets",
+    "memecoin": "Top memecoin by 24h volume — AgentPay Markets",
+    "fear-greed": "Crypto Fear & Greed index — AgentPay Markets",
+}
+
+
+def bazaar_output_schema(symbol: str, endpoint: str = "crypto") -> dict:
     """Discovery info for the Bazaar extension, in the x402 v1 format.
 
     v1 carries Bazaar discovery data in PaymentRequirements.outputSchema
     (v2 puts it in extensions.bazaar; the SDKs convert between them).
     The client echoes this into the payment payload; a Bazaar-enabled
     facilitator catalogs the resource when a payment carrying it settles.
-    The example price below is the real mainnet test result of
-    2026-12-12 (BTC 47,658 $) — an example, not a live quote.
+    Examples below are real values observed live 2026-12-12 — examples,
+    not live quotes. The crypto example price (BTC 47,658 $) is the real
+    mainnet test result of 2026-12-12.
     """
+    if endpoint == "stocks":
+        return {
+            "input": {
+                "type": "http",
+                "method": "GET",
+                "queryParams": {"symbol": symbol},
+            },
+            "output": {
+                "type": "json",
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "symbol": {"type": "string"},
+                        "price_usd": {"type": "number"},
+                        "change_24h_pct": {"type": "number"},
+                        "market_open": {"type": "boolean"},
+                        "as_of": {"type": "integer"},
+                        "source": {"type": "string", "enum": ["yahoo"]},
+                        "fetched_at": {"type": "integer"},
+                        "payment": {
+                            "type": "object",
+                            "properties": {
+                                "amount_usdc": {"type": "number"},
+                                "settled_tx": {"type": "string"},
+                                "network": {"type": "string"},
+                            },
+                        },
+                    },
+                },
+                "example": {
+                    "symbol": symbol,
+                    "price_usd": 338.65,
+                    "change_24h_pct": -0.81,
+                    "market_open": False,
+                    "as_of": 1797022801,
+                    "source": "yahoo",
+                    "fetched_at": 1797033600,
+                    "payment": {
+                        "amount_usdc": 0.002,
+                        "settled_tx": "<transaction signature>",
+                        "network": "solana",
+                    },
+                },
+            },
+        }
+    if endpoint == "memecoin":
+        return {
+            "input": {"type": "http", "method": "GET", "queryParams": {}},
+            "output": {
+                "type": "json",
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "symbol": {"type": "string"},
+                        "price_usd": {"type": "number"},
+                        "change_24h_pct": {"type": "number"},
+                        "volume_24h_usd": {"type": "number"},
+                        "source": {"type": "string", "enum": ["coingecko"]},
+                        "fetched_at": {"type": "integer"},
+                        "payment": {
+                            "type": "object",
+                            "properties": {
+                                "amount_usdc": {"type": "number"},
+                                "settled_tx": {"type": "string"},
+                                "network": {"type": "string"},
+                            },
+                        },
+                    },
+                },
+                "example": {
+                    "name": "Dogecoin",
+                    "symbol": "DOGE",
+                    "price_usd": 0.04766983,
+                    "change_24h_pct": 0.95,
+                    "volume_24h_usd": 313112645,
+                    "source": "coingecko",
+                    "fetched_at": 1797033600,
+                    "payment": {
+                        "amount_usdc": 0.002,
+                        "settled_tx": "<transaction signature>",
+                        "network": "solana",
+                    },
+                },
+            },
+        }
+    if endpoint == "fear-greed":
+        return {
+            "input": {"type": "http", "method": "GET", "queryParams": {}},
+            "output": {
+                "type": "json",
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "value": {"type": "integer"},
+                        "label": {"type": "string"},
+                        "timestamp": {"type": "integer"},
+                        "source": {"type": "string", "enum": ["alternative.me"]},
+                        "fetched_at": {"type": "integer"},
+                        "payment": {
+                            "type": "object",
+                            "properties": {
+                                "amount_usdc": {"type": "number"},
+                                "settled_tx": {"type": "string"},
+                                "network": {"type": "string"},
+                            },
+                        },
+                    },
+                },
+                "example": {
+                    "value": 7,
+                    "label": "Extreme Fear",
+                    "timestamp": 1797033600,
+                    "source": "alternative.me",
+                    "fetched_at": 1797033600,
+                    "payment": {
+                        "amount_usdc": 0.002,
+                        "settled_tx": "<transaction signature>",
+                        "network": "solana",
+                    },
+                },
+            },
+        }
     return {
         "input": {
             "type": "http",
@@ -282,12 +456,13 @@ def _symbol_from_resource(resource_url: str) -> str:
 
 def payment_requirements_solana(resource_url: str) -> dict:
     """The x402 v1 'accepts' entry for this endpoint (Solana USDC)."""
+    endpoint = _endpoint_from_resource(resource_url)
     return {
         "scheme": "exact",
         "network": NETWORK,
         "maxAmountRequired": str(PRICE_BASE_UNITS),
         "resource": resource_url,
-        "description": "Live crypto price in USD — AgentPay Markets",
+        "description": ENDPOINT_DESCRIPTIONS[endpoint],
         "mimeType": "application/json",
         "payTo": PAY_TO,
         "maxTimeoutSeconds": 60,
@@ -297,7 +472,7 @@ def payment_requirements_solana(resource_url: str) -> dict:
             "version": "2",
             "feePayer": FEE_PAYER,
         },
-        "outputSchema": bazaar_output_schema(_symbol_from_resource(resource_url)),
+        "outputSchema": bazaar_output_schema(_symbol_from_resource(resource_url), endpoint),
     }
 
 
@@ -312,12 +487,13 @@ def payment_requirements_base(resource_url: str) -> dict:
     is not used for this rail. extra.name is exactly "USD Coin": PayAPI
     Market requires that string on Base USDC.
     """
+    endpoint = _endpoint_from_resource(resource_url)
     return {
         "scheme": "exact",
         "network": BASE_NETWORK,
         "maxAmountRequired": str(PRICE_BASE_UNITS),
         "resource": resource_url,
-        "description": "Live crypto price in USD — AgentPay Markets",
+        "description": ENDPOINT_DESCRIPTIONS[endpoint],
         "mimeType": "application/json",
         "payTo": BASE_PAY_TO,
         "maxTimeoutSeconds": 60,
@@ -326,7 +502,7 @@ def payment_requirements_base(resource_url: str) -> dict:
             "name": "USD Coin",
             "version": "2",
         },
-        "outputSchema": bazaar_output_schema(_symbol_from_resource(resource_url)),
+        "outputSchema": bazaar_output_schema(_symbol_from_resource(resource_url), endpoint),
     }
 
 
@@ -372,6 +548,7 @@ def payment_requirements_v2_solana(resource_url: str) -> dict:
     entry. The outputSchema (input + output) is what x402scan's
     SCHEMA_INPUT_MISSING / SCHEMA_OUTPUT_MISSING warnings asked for.
     """
+    endpoint = _endpoint_from_resource(resource_url)
     return {
         "scheme": "exact",
         "network": SOLANA_NETWORK_V2,
@@ -384,12 +561,13 @@ def payment_requirements_v2_solana(resource_url: str) -> dict:
             "version": "2",
             "feePayer": FEE_PAYER,
         },
-        "outputSchema": bazaar_output_schema(_symbol_from_resource(resource_url)),
+        "outputSchema": bazaar_output_schema(_symbol_from_resource(resource_url), endpoint),
     }
 
 
 def payment_requirements_v2_base(resource_url: str) -> dict:
     """The x402 v2 'accepts' entry for this endpoint (USDC on Base)."""
+    endpoint = _endpoint_from_resource(resource_url)
     return {
         "scheme": "exact",
         "network": BASE_NETWORK_V2,
@@ -401,7 +579,7 @@ def payment_requirements_v2_base(resource_url: str) -> dict:
             "name": "USD Coin",
             "version": "2",
         },
-        "outputSchema": bazaar_output_schema(_symbol_from_resource(resource_url)),
+        "outputSchema": bazaar_output_schema(_symbol_from_resource(resource_url), endpoint),
     }
 
 
@@ -426,11 +604,12 @@ def payment_required_v2(resource_url: str, error: str | None = None) -> dict:
     the Bazaar note in the module docstring.
     """
     symbol = _symbol_from_resource(resource_url)
+    endpoint = _endpoint_from_resource(resource_url)
     body = {
         "x402Version": 2,
         "resource": {
             "url": resource_url,
-            "description": "Live crypto price in USD — AgentPay Markets",
+            "description": ENDPOINT_DESCRIPTIONS[endpoint],
             "mimeType": "application/json",
             "serviceName": BAZAAR_SERVICE_NAME,
             "tags": BAZAAR_TAGS,
@@ -439,7 +618,7 @@ def payment_required_v2(resource_url: str, error: str | None = None) -> dict:
         "extensions": {
             "bazaar": {
                 "discoverable": True,
-                "info": bazaar_output_schema(symbol),
+                "info": bazaar_output_schema(symbol, endpoint),
             }
         },
     }
@@ -586,6 +765,137 @@ def fetch_live_price(symbol: str) -> dict:
             _PRICE_CACHE[symbol] = (result, time.time())
         return dict(result)
     raise RuntimeError(f"all price sources failed: {last_error}")
+
+
+def _cached_fetch(cache_key: str, fetch_fn):
+    """Shared 45 s cache for the non-crypto endpoints (separate cache
+    key per endpoint, same TTL as the crypto price cache). Returns a
+    copy, so the caller can add its payment block without polluting
+    the cache. Raises the feed error if the fetch fails."""
+    now = time.time()
+    with _PRICE_CACHE_LOCK:
+        cached, cached_at = _PRICE_CACHE.get(cache_key, (None, 0))
+        if cached is not None and now - cached_at < PRICE_CACHE_TTL:
+            return dict(cached)
+    result = fetch_fn()
+    with _PRICE_CACHE_LOCK:
+        _PRICE_CACHE[cache_key] = (result, time.time())
+    return dict(result)
+
+
+def _fetch_yahoo_stock(symbol: str, host: str) -> dict:
+    """Live US stock price from the Yahoo Finance chart API (no key).
+
+    Uses meta.regularMarketPrice (last trade / last close) and
+    meta.chartPreviousClose for the 24h change, and
+    meta.currentTradingPeriod.regular (start/end, US Eastern) to say
+    whether the market is open right now. Outside market hours the
+    price returned IS the last close and market_open is False — the
+    response says so; a price is never invented.
+    """
+    data = http_get_json(
+        f"{host}/v8/finance/chart/{symbol}?range=5d&interval=1d")
+    result = (data.get("chart") or {}).get("result") or []
+    if not result:
+        raise RuntimeError(f"yahoo: no chart result for {symbol}: {data}")
+    meta = result[0].get("meta") or {}
+    price = meta.get("regularMarketPrice")
+    if price is None:
+        raise RuntimeError(f"yahoo: no regularMarketPrice for {symbol}")
+    # 24h change: last close vs the previous close in the returned
+    # 5-day series (self-consistent — verified 2026-12-12: AAPL Fri
+    # close 338.65 vs Thu close 341.43 = -0.81%, matching Yahoo's own
+    # regularMarketChangePercent). Do NOT use meta.chartPreviousClose:
+    # it is stale here (345.87, matching no close in the window) and
+    # gave a wrong -2.09%. Fallbacks: Yahoo's own percent, then
+    # chartPreviousClose.
+    change = None
+    closes = ((result[0].get("indicators") or {}).get("quote") or [{}])[0].get("close") or []
+    closes = [c for c in closes if c is not None]
+    if len(closes) >= 2:
+        change = round((float(closes[-1]) - float(closes[-2])) / float(closes[-2]) * 100, 2)
+    elif meta.get("regularMarketChangePercent") is not None:
+        change = round(float(meta["regularMarketChangePercent"]), 2)
+    elif meta.get("chartPreviousClose"):
+        prev_close = meta["chartPreviousClose"]
+        change = round((float(price) - float(prev_close)) / float(prev_close) * 100, 2)
+    now = int(time.time())
+    regular = (meta.get("currentTradingPeriod") or {}).get("regular") or {}
+    start, end = regular.get("start"), regular.get("end")
+    market_open = bool(start and end and start <= now < end)
+    return {
+        "symbol": symbol,
+        "price_usd": float(price),
+        "change_24h_pct": change,
+        "market_open": market_open,
+        "as_of": int(meta.get("regularMarketTime") or now),
+        "source": "yahoo",
+        "fetched_at": now,
+    }
+
+
+def fetch_live_stock(symbol: str) -> dict:
+    """Live stock price, cheapest path first: fresh cache, Yahoo
+    query1, Yahoo query2. Raises the last feed error if every source
+    fails — the caller must treat that as 'do not settle'."""
+    last_error = None
+    for host in YAHOO_HOSTS:
+        try:
+            return _cached_fetch(f"stock:{symbol}",
+                                 lambda h=host: _fetch_yahoo_stock(symbol, h))
+        except Exception as exc:  # 429 / 5xx / timeout / bad payload: next host
+            last_error = exc
+            continue
+    raise RuntimeError(f"all stock sources failed: {last_error}")
+
+
+def fetch_top_memecoin() -> dict:
+    """Top memecoin by 24h volume, from CoinGecko coins/markets
+    (category meme-token, order volume_desc, first entry). Raises if
+    the feed fails or returns no coins."""
+    def _fetch():
+        qs = urllib.parse.urlencode({
+            "vs_currency": "usd",
+            "category": "meme-token",
+            "order": "volume_desc",
+            "per_page": 1,
+            "page": 1,
+            "price_change_percentage": "24h",
+        })
+        data = http_get_json(f"{COINGECKO_MARKETS}?{qs}")
+        if not data:
+            raise RuntimeError("coingecko: empty meme-token list")
+        entry = data[0]
+        return {
+            "name": entry["name"],
+            "symbol": str(entry["symbol"]).upper(),
+            "price_usd": entry["current_price"],
+            "change_24h_pct": round(entry.get("price_change_percentage_24h") or 0.0, 2),
+            "volume_24h_usd": entry.get("total_volume"),
+            "source": "coingecko",
+            "fetched_at": int(time.time()),
+        }
+    return _cached_fetch("memecoin:top", _fetch)
+
+
+def fetch_fear_greed() -> dict:
+    """Crypto Fear & Greed index from api.alternative.me/fng (no key).
+    Returns value 0-100, the label (e.g. "Extreme Fear") and the
+    index timestamp. Raises if the feed fails."""
+    def _fetch():
+        data = http_get_json(FEAR_GREED_URL)
+        entries = data.get("data") or []
+        if not entries:
+            raise RuntimeError("alternative.me: empty fear-greed data")
+        entry = entries[0]
+        return {
+            "value": int(entry["value"]),
+            "label": entry["value_classification"],
+            "timestamp": int(entry["timestamp"]),
+            "source": "alternative.me",
+            "fetched_at": int(time.time()),
+        }
+    return _cached_fetch("fear-greed", _fetch)
 
 
 # --------------------------------------------------------------------------
@@ -803,21 +1113,27 @@ def openapi_document(host: str) -> dict:
         "openapi": "3.0.3",
         "info": {
             "title": "AgentPay Markets — x402 live market data",
-            "version": "0.3.0",
+            "version": "0.4.0",
             "description": (
-                "Live crypto prices in USD, paid per query in USDC via "
+                "Live market data in USD, paid per query in USDC via "
                 "x402 — DUAL-STACK v1 + v2, two rails: Solana (payTo = "
                 "owner's Solana wallet) and Base (payTo = owner's Base "
-                "0x wallet). GET /v1/crypto/price without payment returns "
-                "HTTP 402: the v1 JSON body (x402Version 1, accepts) plus "
-                "the PAYMENT-REQUIRED header carrying the base64 v2 "
-                "PaymentRequired object (x402Version 2, CAIP-2 networks, "
-                "amount, input/output schemas). Repeat the request with "
-                "an X-PAYMENT header (v1) or a PAYMENT-SIGNATURE header "
-                "(v2) carrying the signed payment to receive the price; "
-                "the 200 response carries X-PAYMENT-RESPONSE and "
-                "PAYMENT-RESPONSE settlement headers. Price: $0.002 USDC "
-                "per query, either rail, either version."
+                "0x wallet). Four paid endpoints, all $0.002 USDC per "
+                "query: GET /v1/crypto/price (live crypto price), "
+                "GET /v1/stocks/price (live US stock price, Yahoo "
+                "Finance), GET /v1/memecoin/top (top memecoin by 24h "
+                "volume, CoinGecko), GET /v1/market/fear-greed (Crypto "
+                "Fear & Greed index, alternative.me). Each without "
+                "payment returns HTTP 402: the v1 JSON body (x402Version "
+                "1, accepts) plus the PAYMENT-REQUIRED header carrying "
+                "the base64 v2 PaymentRequired object (x402Version 2, "
+                "CAIP-2 networks, amount, input/output schemas). Repeat "
+                "the request with an X-PAYMENT header (v1) or a "
+                "PAYMENT-SIGNATURE header (v2) carrying the signed "
+                "payment to receive the data; the 200 response carries "
+                "X-PAYMENT-RESPONSE and PAYMENT-RESPONSE settlement "
+                "headers. Price: $0.002 USDC per query, either rail, "
+                "either version."
             ),
         },
         "servers": [{"url": base}],
@@ -875,6 +1191,129 @@ def openapi_document(host: str) -> dict:
                     },
                 }
             },
+            "/v1/stocks/price": {
+                "get": {
+                    "summary": "Live US stock price in USD (x402 paid)",
+                    "description": (
+                        "Live price from the Yahoo Finance chart API. "
+                        "Outside US market hours the price returned is "
+                        "the last close and market_open is false — a "
+                        "price is never invented."
+                    ),
+                    "parameters": [
+                        {
+                            "name": "symbol",
+                            "in": "query",
+                            "required": True,
+                            "schema": {"type": "string", "enum": sorted(STOCK_SYMBOLS)},
+                        },
+                    ],
+                    "responses": {
+                        "200": {
+                            "description": "Live stock price JSON for a paid query.",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/StockPriceResponse"}
+                                }
+                            },
+                        },
+                        "400": {"description": "Unknown symbol — no price is invented."},
+                        "402": {
+                            "description": (
+                                "Payment required — dual-stack: v1 JSON body "
+                                "(x402Version 1, accepts: Solana USDC and "
+                                "Base USDC) plus the PAYMENT-REQUIRED header "
+                                "with the base64 v2 PaymentRequired object "
+                                "(x402Version 2, CAIP-2 networks, amount, "
+                                "input/output schemas)."
+                            ),
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/PaymentRequired"}
+                                }
+                            },
+                        },
+                        "503": {
+                            "description": "Stock feed unavailable — payment not taken, retry later.",
+                        },
+                    },
+                }
+            },
+            "/v1/memecoin/top": {
+                "get": {
+                    "summary": "Top memecoin by 24h volume (x402 paid)",
+                    "description": (
+                        "Top memecoin by 24h trading volume from "
+                        "CoinGecko coins/markets (category meme-token, "
+                        "order volume_desc). No parameters."
+                    ),
+                    "responses": {
+                        "200": {
+                            "description": "Top memecoin JSON for a paid query.",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/MemecoinTopResponse"}
+                                }
+                            },
+                        },
+                        "402": {
+                            "description": (
+                                "Payment required — dual-stack: v1 JSON body "
+                                "(x402Version 1, accepts: Solana USDC and "
+                                "Base USDC) plus the PAYMENT-REQUIRED header "
+                                "with the base64 v2 PaymentRequired object "
+                                "(x402Version 2, CAIP-2 networks, amount, "
+                                "input/output schemas)."
+                            ),
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/PaymentRequired"}
+                                }
+                            },
+                        },
+                        "503": {
+                            "description": "Memecoin feed unavailable — payment not taken, retry later.",
+                        },
+                    },
+                }
+            },
+            "/v1/market/fear-greed": {
+                "get": {
+                    "summary": "Crypto Fear & Greed index (x402 paid)",
+                    "description": (
+                        "Crypto Fear & Greed index (value 0-100 + label) "
+                        "from api.alternative.me/fng. No parameters."
+                    ),
+                    "responses": {
+                        "200": {
+                            "description": "Fear & Greed JSON for a paid query.",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/FearGreedResponse"}
+                                }
+                            },
+                        },
+                        "402": {
+                            "description": (
+                                "Payment required — dual-stack: v1 JSON body "
+                                "(x402Version 1, accepts: Solana USDC and "
+                                "Base USDC) plus the PAYMENT-REQUIRED header "
+                                "with the base64 v2 PaymentRequired object "
+                                "(x402Version 2, CAIP-2 networks, amount, "
+                                "input/output schemas)."
+                            ),
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/PaymentRequired"}
+                                }
+                            },
+                        },
+                        "503": {
+                            "description": "Fear & Greed feed unavailable — payment not taken, retry later.",
+                        },
+                    },
+                }
+            },
             "/health": {
                 "get": {
                     "summary": "Service health and payment terms summary",
@@ -903,6 +1342,64 @@ def openapi_document(host: str) -> dict:
                         "price_usd": {"type": "number"},
                         "change_24h_pct": {"type": "number"},
                         "source": {"type": "string", "enum": ["coingecko", "binance"]},
+                        "fetched_at": {"type": "integer"},
+                        "payment": {
+                            "type": "object",
+                            "properties": {
+                                "amount_usdc": {"type": "number"},
+                                "settled_tx": {"type": "string"},
+                                "network": {"type": "string"},
+                            },
+                        },
+                    },
+                },
+                "StockPriceResponse": {
+                    "type": "object",
+                    "properties": {
+                        "symbol": {"type": "string"},
+                        "price_usd": {"type": "number"},
+                        "change_24h_pct": {"type": "number"},
+                        "market_open": {"type": "boolean"},
+                        "as_of": {"type": "integer"},
+                        "source": {"type": "string", "enum": ["yahoo"]},
+                        "fetched_at": {"type": "integer"},
+                        "payment": {
+                            "type": "object",
+                            "properties": {
+                                "amount_usdc": {"type": "number"},
+                                "settled_tx": {"type": "string"},
+                                "network": {"type": "string"},
+                            },
+                        },
+                    },
+                },
+                "MemecoinTopResponse": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "symbol": {"type": "string"},
+                        "price_usd": {"type": "number"},
+                        "change_24h_pct": {"type": "number"},
+                        "volume_24h_usd": {"type": "number"},
+                        "source": {"type": "string", "enum": ["coingecko"]},
+                        "fetched_at": {"type": "integer"},
+                        "payment": {
+                            "type": "object",
+                            "properties": {
+                                "amount_usdc": {"type": "number"},
+                                "settled_tx": {"type": "string"},
+                                "network": {"type": "string"},
+                            },
+                        },
+                    },
+                },
+                "FearGreedResponse": {
+                    "type": "object",
+                    "properties": {
+                        "value": {"type": "integer"},
+                        "label": {"type": "string"},
+                        "timestamp": {"type": "integer"},
+                        "source": {"type": "string", "enum": ["alternative.me"]},
                         "fetched_at": {"type": "integer"},
                         "payment": {
                             "type": "object",
@@ -948,12 +1445,14 @@ def openapi_document(host: str) -> dict:
 def x402_discovery_document(host: str) -> dict:
     """Machine-readable x402 discovery document (what x402scan looks for).
 
-    Lists the one paid resource this origin serves, with the exact
+    Lists the four paid resources this origin serves, with the exact
     payment terms from the live 402 response — built by the same
     payment_requirements_all() / payment_requirements_v2_all() helpers,
     so it cannot drift from the 402. Both rails are listed, in both
     protocol versions: v1 fields (x402Version 1, accepts) and v2
-    fields (paymentRequiredV2, acceptsV2, networksV2).
+    fields (paymentRequiredV2, acceptsV2, networksV2). The top-level
+    resource/accepts fields keep describing the crypto endpoint for
+    backwards compatibility; "resources" / "endpoints" list all four.
     The "service" and "extensions.bazaar" blocks publish the Bazaar
     discovery metadata: the endpoint is discoverable, but cataloging
     only happens when a payment carrying the extension settles through
@@ -963,13 +1462,37 @@ def x402_discovery_document(host: str) -> dict:
     resource_url = f"https://{host}/v1/crypto/price?symbol=BTC"
     accepts = payment_requirements_all(resource_url)
     accepts_v2 = payment_requirements_v2_all(resource_url)
+    # All four paid resources, each with its own accepts (Base first,
+    # Solana second, same as the live 402) and v2 accepts — built by
+    # the same helpers as the 402, so discovery cannot drift from it.
+    all_resources = [
+        f"https://{host}/v1/crypto/price?symbol=BTC",
+        f"https://{host}/v1/stocks/price?symbol=AAPL",
+        f"https://{host}/v1/memecoin/top",
+        f"https://{host}/v1/market/fear-greed",
+    ]
+    resources = [
+        {
+            "method": "GET",
+            "resource": url,
+            "description": ENDPOINT_DESCRIPTIONS[_endpoint_from_resource(url)],
+            "price_usdc": PRICE_BASE_UNITS / 1_000_000,
+            "accepts": payment_requirements_all(url),
+            "acceptsV2": payment_requirements_v2_all(url),
+            "paymentRequiredV2": payment_required_v2(url),
+        }
+        for url in all_resources
+    ]
     return {
         "x402Version": 1,
         "x402Versions": [1, 2],
         "name": "AgentPay Markets",
         "description": (
-            "Live crypto prices in USD, paid per query in USDC via x402 — "
-            "dual-stack v1 + v2, two rails: Solana and Base."
+            "Live market data in USD, paid per query in USDC via x402 — "
+            "dual-stack v1 + v2, two rails: Solana and Base. Four paid "
+            "endpoints, all $0.002 USDC per query: live crypto price, "
+            "live US stock price, top memecoin by 24h volume, Crypto "
+            "Fear & Greed index."
         ),
         "resource": resource_url,
         "accepts": accepts,
@@ -1014,15 +1537,8 @@ def x402_discovery_document(host: str) -> dict:
                 "info": bazaar_output_schema("BTC"),
             }
         },
-        "endpoints": [
-            {
-                "method": "GET",
-                "resource": resource_url,
-                "description": "Live crypto price in USD — AgentPay Markets",
-                "price_usdc": PRICE_BASE_UNITS / 1_000_000,
-                "accepts": accepts,
-            }
-        ],
+        "endpoints": resources,
+        "resources": resources,
         "documentation": f"https://{host}/openapi.json",
     }
 
@@ -1079,6 +1595,12 @@ class Handler(BaseHTTPRequestHandler):
                     "payTo": BASE_PAY_TO,
                     "facilitator": FACILITATOR_URL,
                 },
+                "endpoints": [
+                    "/v1/crypto/price",
+                    "/v1/stocks/price",
+                    "/v1/memecoin/top",
+                    "/v1/market/fear-greed",
+                ],
             })
             return
 
@@ -1090,21 +1612,75 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, x402_discovery_document(host))
             return
 
-        if parsed.path != "/v1/crypto/price":
-            self._send(404, {"error": "not found"})
-            return
-
+        # --- Paid endpoints: all $0.002 USDC, same verify -> fetch ->
+        # settle order, same dual-stack 402. A missing ?symbol= defaults
+        # to BTC (crypto) / SPY (stocks) so directory health probes that
+        # hit the bare path see the 402 challenge, not a 400; a symbol
+        # that IS given but unknown still gets 400, never an invented
+        # price. The shared paid flow lives in _handle_paid below.
         query = urllib.parse.parse_qs(parsed.query)
-        symbol = (query.get("symbol") or [""])[0].upper()
-        if symbol not in SYMBOLS:
-            self._send(400, {
-                "error": "unknown symbol",
-                "supported": sorted(SYMBOLS),
-            })
+        if parsed.path == "/v1/crypto/price":
+            symbol = (query.get("symbol") or ["BTC"])[0].upper()
+            if symbol not in SYMBOLS:
+                self._send(400, {
+                    "error": "unknown symbol",
+                    "supported": sorted(SYMBOLS),
+                })
+                return
+            resource_url = f"http://{host}{parsed.path}?symbol={symbol}"
+            self._handle_paid(
+                resource_url, query,
+                lambda: fetch_live_price(symbol),
+                "price feed unavailable — payment not taken, please retry",
+            )
             return
 
+        if parsed.path == "/v1/stocks/price":
+            symbol = (query.get("symbol") or ["SPY"])[0].upper()
+            if symbol not in STOCK_SYMBOLS:
+                self._send(400, {
+                    "error": "unknown symbol",
+                    "supported": sorted(STOCK_SYMBOLS),
+                })
+                return
+            resource_url = f"http://{host}{parsed.path}?symbol={symbol}"
+            self._handle_paid(
+                resource_url, query,
+                lambda: fetch_live_stock(symbol),
+                "stock feed unavailable — payment not taken, please retry",
+            )
+            return
+
+        if parsed.path == "/v1/memecoin/top":
+            resource_url = f"http://{host}{parsed.path}"
+            self._handle_paid(
+                resource_url, query, fetch_top_memecoin,
+                "memecoin feed unavailable — payment not taken, please retry",
+            )
+            return
+
+        if parsed.path == "/v1/market/fear-greed":
+            resource_url = f"http://{host}{parsed.path}"
+            self._handle_paid(
+                resource_url, query, fetch_fear_greed,
+                "fear-greed feed unavailable — payment not taken, please retry",
+            )
+            return
+
+        self._send(404, {"error": "not found"})
+
+    def _handle_paid(self, resource_url: str, query: dict,
+                     fetch_data, feed_error: str):
+        """Shared paid-endpoint flow for all four endpoints: collect a
+        payment (X-PAYMENT v1 / PAYMENT-SIGNATURE v2 / direct
+        ?payment_signature=), verify it (no funds move), fetch the
+        data, and only then settle/record the payment. A buyer must
+        never pay and get a 502 because a feed failed. fetch_data is a
+        zero-arg callable returning the response dict (without the
+        payment block); feed_error is the 503 message if it raises.
+        The whole flow runs under one lock so a payment cannot be
+        settled twice by two concurrent requests."""
         # Stable resource URL: symbol only, never the payment signature.
-        resource_url = f"http://{host}{parsed.path}?symbol={symbol}"
         all_requirements = payment_requirements_all(resource_url)
         all_requirements_v2 = payment_requirements_v2_all(resource_url)
         # The Solana v1 entry, used for direct (Solana-only) verification.
@@ -1222,13 +1798,13 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 is_direct = False
 
-            # --- Price BEFORE settle. If the feed is down, the payment
+            # --- Data BEFORE settle. If the feed is down, the payment
             # is not taken: 503, and the buyer can retry.
             try:
-                price = fetch_live_price(symbol)
+                data = fetch_data()
             except Exception as exc:
                 self._send(503, {
-                    "error": "price feed unavailable — payment not taken, please retry",
+                    "error": feed_error,
                     "detail": str(exc),
                 })
                 return
@@ -1268,12 +1844,12 @@ class Handler(BaseHTTPRequestHandler):
             "amount": str(PRICE_BASE_UNITS),
         }
         receipt_header = _b64_json(receipt_obj)
-        price["payment"] = {
+        data["payment"] = {
             "amount_usdc": PRICE_BASE_UNITS / 1_000_000,
             "settled_tx": receipt.get("transaction"),
             "network": receipt.get("network", NETWORK),
         }
-        self._send(200, price, {
+        self._send(200, data, {
             "X-PAYMENT-RESPONSE": receipt_header,
             "PAYMENT-RESPONSE": receipt_header,
         })
@@ -1292,6 +1868,7 @@ def main():
     print(f"  payTo (Solana USDC): {PAY_TO}")
     print(f"  payTo (Base USDC): {BASE_PAY_TO}")
     print(f"  price per query: ${PRICE_BASE_UNITS / 1_000_000:.3f} USDC (either rail)")
+    print("  paid endpoints: /v1/crypto/price, /v1/stocks/price, /v1/memecoin/top, /v1/market/fear-greed")
     print("  x402: dual-stack v1 + v2 (PAYMENT-REQUIRED header, PAYMENT-SIGNATURE)")
     print(f"  mode: {'direct on-chain verification (Solana only, v1 only)' if args.direct else 'facilitator ' + FACILITATOR_URL}")
     print("  WARNING: reference implementation only — not deployed, no TLS.")

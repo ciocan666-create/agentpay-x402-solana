@@ -9,9 +9,16 @@ What it does
 ------------
 * GET /v1/crypto/price?symbol=BTC  -> HTTP 402 with x402 v1 Solana USDC terms
   when no X-PAYMENT header is present.
-* Same request with a valid X-PAYMENT header -> the payment is verified and
-  settled through the PayAI x402 facilitator (which supports Solana mainnet
-  on x402 v1), then the live price is returned as JSON.
+* Same request with a valid X-PAYMENT header -> the payment is verified
+  (facilitator verify — no funds move), the live price is fetched, and
+  only then is the payment settled through the PayAI x402 facilitator
+  (which supports Solana mainnet on x402 v1). Fetch-before-settle:
+  a buyer must never pay and then get a 502 because the price feed
+  failed (that bug cost two real 0.002 USDC payments on 2026-12-12).
+  Prices are cached briefly (45 s) and CoinGecko falls back to Binance
+  so the feed survives a 429.
+* GET /openapi.json and GET /.well-known/x402 serve machine-readable
+  discovery documents (required by x402 catalogs such as x402scan).
 * --direct mode: instead of the facilitator, verify a submitted Solana
   transaction signature directly against the public Solana RPC
   (getTransaction, jsonParsed). Fallback / testing path only.
@@ -46,14 +53,15 @@ Security notes
 * In facilitator mode the facilitator settles; the server only forwards the
   buyer's signed payload. The facilitator cannot move funds the buyer did
   not authorize.
-* Replay protection is in-memory only in this reference code. A production
-  deployment must persist settled signatures (and settled payment payloads)
-  in a database, or a paid query could be replayed after a restart.
+* Replay protection is persistent: settled signatures and payloads are
+  stored in settled.json next to this file (atomic write), so a restart
+  cannot re-accept a payment that was already redeemed.
 """
 
 import argparse
 import base64
 import json
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -93,12 +101,39 @@ SYMBOLS = {
     "ADA": "cardano",
 }
 
+# Binance spot pairs for the same symbols (fallback when CoinGecko fails).
+# api.binance.com geo-blocks US IPs (Render runs in Oregon, US), so
+# api.binance.us is tried next — same public endpoints, no key.
+BINANCE_SYMBOLS = {
+    "BTC": "BTCUSDT",
+    "ETH": "ETHUSDT",
+    "SOL": "SOLUSDT",
+    "DOGE": "DOGEUSDT",
+    "XRP": "XRPUSDT",
+    "ADA": "ADAUSDT",
+}
+BINANCE_HOSTS = ["https://api.binance.com", "https://api.binance.us"]
+
+# Short in-memory price cache: repeated queries inside the TTL reuse the
+# last fetched price instead of hammering the free feeds. CoinGecko
+# rate-limits aggressively — HTTP 429 caused two real paid queries to
+# fail with 502 on 2026-12-12. The handler always returns a copy of the
+# cached dict, so it can add the payment block without polluting it.
+PRICE_CACHE_TTL = 45  # seconds
+_PRICE_CACHE: dict = {}
+_PRICE_CACHE_LOCK = threading.Lock()
+
 # Settled payments seen by this process (replay protection).
 # Persisted to settled.json next to this file so a restart cannot
 # re-accept a payment that was already redeemed. The file holds only
 # public transaction signatures and payload hashes — no secrets.
 SETTLED_SIGNATURES = set()
 SETTLED_PAYLOADS = set()
+
+# Serializes the whole paid-request flow (verify -> fetch price ->
+# settle/record) so two concurrent requests can never settle or record
+# the same payment twice.
+_PAYMENT_LOCK = threading.Lock()
 
 import os
 SETTLED_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "settled.json")
@@ -229,7 +264,7 @@ def rpc_get_transaction(signature: str):
     return None, last_error
 
 
-def fetch_live_price(symbol: str) -> dict:
+def _fetch_coingecko_price(symbol: str) -> dict:
     """Live price from the public CoinGecko API (no key)."""
     coin_id = SYMBOLS[symbol]
     qs = urllib.parse.urlencode(
@@ -246,14 +281,61 @@ def fetch_live_price(symbol: str) -> dict:
     }
 
 
+def _fetch_binance_price(symbol: str, host: str) -> dict:
+    """Live price from a Binance public 24h ticker (no key)."""
+    pair = BINANCE_SYMBOLS[symbol]
+    data = http_get_json(f"{host}/api/v3/ticker/24hr?symbol={pair}")
+    return {
+        "symbol": symbol,
+        "price_usd": float(data["lastPrice"]),
+        "change_24h_pct": round(float(data["priceChangePercent"]), 2),
+        "source": "binance",
+        "fetched_at": int(time.time()),
+    }
+
+
+def fetch_live_price(symbol: str) -> dict:
+    """Live price, cheapest path first: fresh cache, CoinGecko, Binance.
+
+    Raises the last feed error if every source fails. The caller must
+    treat that as 'do not settle' — never as 'settle then 502'.
+    Always returns a copy, so the caller can add its payment block
+    without polluting the cache.
+    """
+    now = time.time()
+    with _PRICE_CACHE_LOCK:
+        cached, cached_at = _PRICE_CACHE.get(symbol, (None, 0))
+        if cached is not None and now - cached_at < PRICE_CACHE_TTL:
+            return dict(cached)
+    last_error = None
+    sources = [lambda: _fetch_coingecko_price(symbol)]
+    sources += [lambda h=h: _fetch_binance_price(symbol, h)
+                for h in BINANCE_HOSTS]
+    for fetch in sources:
+        try:
+            result = fetch()
+        except Exception as exc:  # 429 / 5xx / timeout / bad payload: next source
+            last_error = exc
+            continue
+        with _PRICE_CACHE_LOCK:
+            _PRICE_CACHE[symbol] = (result, time.time())
+        return dict(result)
+    raise RuntimeError(f"all price sources failed: {last_error}")
+
+
 # --------------------------------------------------------------------------
 # Payment verification
 # --------------------------------------------------------------------------
 
-def verify_and_settle_via_facilitator(payment_payload: dict, requirements: dict):
-    """
-    Primary path: ask the PayAI facilitator to verify, then settle.
-    Returns (ok: bool, receipt: dict | None, error: str | None).
+def _payload_key(payment_payload: dict) -> str:
+    return json.dumps(payment_payload, sort_keys=True)
+
+
+def verify_via_facilitator(payment_payload: dict, requirements: dict):
+    """Verify only: ask the PayAI facilitator to check the signed payload.
+
+    No funds move here. Returns (ok: bool, error: str | None). The
+    payload is settled separately, after the price has been fetched.
     """
     body = {
         "x402Version": 1,
@@ -269,14 +351,27 @@ def verify_and_settle_via_facilitator(payment_payload: dict, requirements: dict)
             if _is_transient_http_error(exc) and attempt == 0:
                 time.sleep(2)
                 continue
-            return False, None, f"facilitator verify failed: {exc}"
+            return False, f"facilitator verify failed: {exc}"
     if not verified.get("isValid"):
-        return False, None, verified.get("invalidReason") or "payment invalid"
+        return False, verified.get("invalidReason") or "payment invalid"
 
     # Idempotency: the same payload must never settle twice.
-    payload_key = json.dumps(payment_payload, sort_keys=True)
-    if payload_key in SETTLED_PAYLOADS:
-        return False, None, "payment already used"
+    if _payload_key(payment_payload) in SETTLED_PAYLOADS:
+        return False, "payment already used"
+    return True, None
+
+
+def settle_via_facilitator(payment_payload: dict, requirements: dict):
+    """Settle a previously verified payload. Returns (ok, receipt, error).
+
+    Call only after the price is in hand — this is the step that moves
+    the buyer's money, so it must be the last thing before serving data.
+    """
+    body = {
+        "x402Version": 1,
+        "paymentPayload": payment_payload,
+        "paymentRequirements": requirements,
+    }
     settled = None
     for attempt in range(2):
         try:
@@ -289,29 +384,33 @@ def verify_and_settle_via_facilitator(payment_payload: dict, requirements: dict)
             return False, None, f"facilitator settle failed: {exc}"
     if not settled.get("success"):
         return False, None, settled.get("errorReason") or "settlement failed"
-    SETTLED_PAYLOADS.add(payload_key)
+    SETTLED_PAYLOADS.add(_payload_key(payment_payload))
     _save_settled()
     return True, settled, None
 
 
 def verify_direct_on_chain(signature: str, requirements: dict):
     """
-    Fallback path: verify a submitted Solana transaction signature directly
-    against the public RPC. The buyer must already have broadcast a USDC
-    transfer to PAY_TO. Returns (ok, receipt, error).
+    Check a submitted Solana transaction signature directly against the
+    public RPC. The buyer must already have broadcast a USDC transfer
+    to PAY_TO. Returns (ok: bool, error: str | None).
+
+    This only CHECKS — it does not record the signature. The caller
+    records it (record_direct_settlement) only after the price has been
+    fetched, so a feed failure can never leave a buyer paid and dataless.
     """
     if signature in SETTLED_SIGNATURES:
-        return False, None, "signature already used"
+        return False, "signature already used"
     tx, error = rpc_get_transaction(signature)
     if tx is None:
-        return False, None, error or "transaction not found"
+        return False, error or "transaction not found"
     meta = tx.get("meta") or {}
     if meta.get("err") is not None:
-        return False, None, "transaction failed on-chain"
+        return False, "transaction failed on-chain"
     # Require a reasonably recent, confirmed transaction.
     block_time = tx.get("blockTime") or 0
     if time.time() - block_time > 600:  # older than 10 minutes: replay risk
-        return False, None, "transaction too old"
+        return False, "transaction too old"
     # Look for a transferChecked of enough USDC into a token account
     # owned by PAY_TO. The destination is matched precisely: the
     # instruction's destination pubkey -> its index in accountKeys ->
@@ -344,10 +443,197 @@ def verify_direct_on_chain(signature: str, requirements: dict):
             found = True
             break
     if not found:
-        return False, None, "no matching USDC transfer to payTo in transaction"
+        return False, "no matching USDC transfer to payTo in transaction"
+    return True, None
+
+
+def record_direct_settlement(signature: str) -> bool:
+    """Record a verified direct payment as used, after the price is in
+    hand. Must be called while holding _PAYMENT_LOCK. Returns False if
+    the signature was already recorded (a concurrent duplicate) — the
+    caller must then refuse to serve data for it."""
+    if signature in SETTLED_SIGNATURES:
+        return False
     SETTLED_SIGNATURES.add(signature)
     _save_settled()
-    return True, {"success": True, "transaction": signature, "network": "solana"}, None
+    return True
+
+
+def openapi_document(host: str) -> dict:
+    """OpenAPI 3.0 description of exactly what this server serves.
+
+    Only real endpoints are listed — nothing is invented. The servers URL
+    is built from the request Host, so the document is accurate on any
+    origin (local test port, tunnel, Render).
+    """
+    base = f"https://{host}"
+    return {
+        "openapi": "3.0.3",
+        "info": {
+            "title": "AgentPay Markets — x402 live market data",
+            "version": "0.2.0",
+            "description": (
+                "Live crypto prices in USD, paid per query in USDC on Solana "
+                "via x402 v1. GET /v1/crypto/price without payment returns "
+                "HTTP 402 with the payment terms; repeat the request with an "
+                "X-PAYMENT header carrying the signed payment to receive the "
+                "price. Price: $0.002 USDC per query."
+            ),
+        },
+        "servers": [{"url": base}],
+        "paths": {
+            "/v1/crypto/price": {
+                "get": {
+                    "summary": "Live crypto price in USD (x402 paid)",
+                    "parameters": [
+                        {
+                            "name": "symbol",
+                            "in": "query",
+                            "required": True,
+                            "schema": {"type": "string", "enum": sorted(SYMBOLS)},
+                        },
+                        {
+                            "name": "payment_signature",
+                            "in": "query",
+                            "required": False,
+                            "description": (
+                                "Manual-test convenience: a Solana transaction "
+                                "signature of a USDC transfer to payTo, "
+                                "verified on-chain instead of an X-PAYMENT header."
+                            ),
+                            "schema": {"type": "string"},
+                        },
+                    ],
+                    "responses": {
+                        "200": {
+                            "description": "Live price JSON for a paid query.",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/PriceResponse"}
+                                }
+                            },
+                        },
+                        "400": {"description": "Unknown symbol — no price is invented."},
+                        "402": {
+                            "description": "Payment required — x402 v1 accepts entry (Solana USDC).",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/PaymentRequired"}
+                                }
+                            },
+                        },
+                        "503": {
+                            "description": "Price feed unavailable — payment not taken, retry later.",
+                        },
+                    },
+                }
+            },
+            "/health": {
+                "get": {
+                    "summary": "Service health and payment terms summary",
+                    "responses": {"200": {"description": "Server is up."}},
+                }
+            },
+            "/openapi.json": {
+                "get": {
+                    "summary": "This OpenAPI document",
+                    "responses": {"200": {"description": "OpenAPI 3.0 JSON."}},
+                }
+            },
+            "/.well-known/x402": {
+                "get": {
+                    "summary": "x402 discovery document",
+                    "responses": {"200": {"description": "x402 discovery JSON."}},
+                }
+            },
+        },
+        "components": {
+            "schemas": {
+                "PriceResponse": {
+                    "type": "object",
+                    "properties": {
+                        "symbol": {"type": "string"},
+                        "price_usd": {"type": "number"},
+                        "change_24h_pct": {"type": "number"},
+                        "source": {"type": "string", "enum": ["coingecko", "binance"]},
+                        "fetched_at": {"type": "integer"},
+                        "payment": {
+                            "type": "object",
+                            "properties": {
+                                "amount_usdc": {"type": "number"},
+                                "settled_tx": {"type": "string"},
+                                "network": {"type": "string"},
+                            },
+                        },
+                    },
+                },
+                "PaymentRequired": {
+                    "type": "object",
+                    "properties": {
+                        "x402Version": {"type": "integer", "example": 1},
+                        "error": {"type": "string"},
+                        "accepts": {
+                            "type": "array",
+                            "items": {"$ref": "#/components/schemas/PaymentRequirements"},
+                        },
+                    },
+                },
+                "PaymentRequirements": {
+                    "type": "object",
+                    "properties": {
+                        "scheme": {"type": "string", "example": "exact"},
+                        "network": {"type": "string", "example": "solana"},
+                        "maxAmountRequired": {"type": "string", "example": "2000"},
+                        "resource": {"type": "string"},
+                        "description": {"type": "string"},
+                        "mimeType": {"type": "string"},
+                        "payTo": {"type": "string"},
+                        "maxTimeoutSeconds": {"type": "integer", "example": 60},
+                        "asset": {"type": "string"},
+                        "extra": {"type": "object"},
+                    },
+                },
+            }
+        },
+    }
+
+
+def x402_discovery_document(host: str) -> dict:
+    """Machine-readable x402 discovery document (what x402scan looks for).
+
+    Lists the one paid resource this origin serves, with the exact
+    payment terms from the live 402 response — built by the same
+    payment_requirements() helper, so it cannot drift from the 402.
+    """
+    resource_url = f"https://{host}/v1/crypto/price?symbol=BTC"
+    accepts = payment_requirements(resource_url)
+    return {
+        "x402Version": 1,
+        "name": "AgentPay Markets",
+        "description": (
+            "Live crypto prices in USD, paid per query in USDC on Solana "
+            "via x402 v1."
+        ),
+        "resource": resource_url,
+        "accepts": [accepts],
+        "accepted": [accepts],
+        "networks": [NETWORK],
+        "scheme": "exact",
+        "asset": USDC_MINT,
+        "payTo": PAY_TO,
+        "price_usdc": PRICE_BASE_UNITS / 1_000_000,
+        "maxAmountRequired": str(PRICE_BASE_UNITS),
+        "endpoints": [
+            {
+                "method": "GET",
+                "resource": resource_url,
+                "description": "Live crypto price in USD — AgentPay Markets",
+                "price_usdc": PRICE_BASE_UNITS / 1_000_000,
+                "accepts": [accepts],
+            }
+        ],
+        "documentation": f"https://{host}/openapi.json",
+    }
 
 
 # --------------------------------------------------------------------------
@@ -372,6 +658,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
+        host = self.headers.get("Host", "localhost:4021")
         if parsed.path == "/health":
             self._send(200, {
                 "status": "ok",
@@ -382,6 +669,14 @@ class Handler(BaseHTTPRequestHandler):
                 "facilitator": FACILITATOR_URL,
                 "mode": "direct" if self.direct_mode else "facilitator",
             })
+            return
+
+        if parsed.path == "/openapi.json":
+            self._send(200, openapi_document(host))
+            return
+
+        if parsed.path == "/.well-known/x402":
+            self._send(200, x402_discovery_document(host))
             return
 
         if parsed.path != "/v1/crypto/price":
@@ -397,7 +692,6 @@ class Handler(BaseHTTPRequestHandler):
             })
             return
 
-        host = self.headers.get("Host", "localhost:4021")
         # Stable resource URL: symbol only, never the payment signature.
         resource_url = f"http://{host}{parsed.path}?symbol={symbol}"
         requirements = payment_requirements(resource_url)
@@ -423,30 +717,65 @@ class Handler(BaseHTTPRequestHandler):
             self._send(status, body)
             return
 
-        # --- A payment was supplied. Verify it before serving any data. ---
-        # Direct payloads ({"scheme": "direct", "signature": ...}) are
-        # verified on-chain in any mode; anything else goes to the
-        # facilitator, unless the server runs in --direct mode.
-        if payment_payload.get("scheme") == "direct" or self.direct_mode:
-            signature = payment_payload.get("signature") or ""
-            ok, receipt, error = verify_direct_on_chain(signature, requirements)
-        else:
-            ok, receipt, error = verify_and_settle_via_facilitator(
-                payment_payload, requirements
-            )
+        # --- A payment was supplied. Order matters (2026-12-12 bug fix):
+        # verify first (no funds move), then fetch the price, and only
+        # then settle/record the payment. A buyer must never pay and get
+        # a 502 because the price feed failed. The whole paid flow runs
+        # under one lock so a payment cannot be settled twice by two
+        # concurrent requests.
+        with _PAYMENT_LOCK:
+            # Direct payloads ({"scheme": "direct", "signature": ...}) are
+            # verified on-chain in any mode; anything else goes to the
+            # facilitator, unless the server runs in --direct mode.
+            if payment_payload.get("scheme") == "direct" or self.direct_mode:
+                signature = payment_payload.get("signature") or ""
+                ok, error = verify_direct_on_chain(signature, requirements)
+                if not ok:
+                    status, body = payment_required_response(resource_url)
+                    body["error"] = f"Payment required ({error})"
+                    self._send(status, body)
+                    return
+                is_direct = True
+            else:
+                ok, error = verify_via_facilitator(payment_payload, requirements)
+                if not ok:
+                    status, body = payment_required_response(resource_url)
+                    body["error"] = f"Payment required ({error})"
+                    self._send(status, body)
+                    return
+                is_direct = False
 
-        if not ok:
-            status, body = payment_required_response(resource_url)
-            body["error"] = f"Payment required ({error})"
-            self._send(status, body)
-            return
+            # --- Price BEFORE settle. If the feed is down, the payment
+            # is not taken: 503, and the buyer can retry.
+            try:
+                price = fetch_live_price(symbol)
+            except Exception as exc:
+                self._send(503, {
+                    "error": "price feed unavailable — payment not taken, please retry",
+                    "detail": str(exc),
+                })
+                return
 
-        # --- Paid. Serve the live data. ---
-        try:
-            price = fetch_live_price(symbol)
-        except Exception as exc:
-            self._send(502, {"error": f"upstream price feed failed: {exc}"})
-            return
+            # --- Settle / record, only now that the data is in hand. ---
+            if is_direct:
+                if not record_direct_settlement(signature):
+                    status, body = payment_required_response(resource_url)
+                    body["error"] = "Payment required (signature already used)"
+                    self._send(status, body)
+                    return
+                receipt = {"success": True, "transaction": signature,
+                           "network": NETWORK}
+            else:
+                ok, receipt, error = settle_via_facilitator(
+                    payment_payload, requirements
+                )
+                if not ok:
+                    status, body = payment_required_response(resource_url)
+                    body["error"] = f"Payment required ({error})"
+                    self._send(status, body)
+                    return
+
+        # --- Paid and settled. Serve the live data. ---
         receipt_header = base64.b64encode(
             json.dumps({
                 "success": True,
@@ -476,8 +805,8 @@ def main():
     print(f"  payTo (Solana USDC): {PAY_TO}")
     print(f"  price per query: ${PRICE_BASE_UNITS / 1_000_000:.3f} USDC")
     print(f"  mode: {'direct on-chain verification' if args.direct else 'facilitator ' + FACILITATOR_URL}")
-    print("  WARNING: reference implementation only — not deployed, no TLS,")
-    print("  in-memory replay protection only. Do not expose as-is.")
+    print("  WARNING: reference implementation only — not deployed, no TLS.")
+    print("  Replay protection is persisted in settled.json next to this file.")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

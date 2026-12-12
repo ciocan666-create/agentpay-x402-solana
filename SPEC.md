@@ -1,4 +1,4 @@
-# AgentPay Markets — x402 payment layer on Solana (USDC)
+# AgentPay Markets — x402 payment layer: Solana (USDC) + Base (USDC)
 
 Date: 2026-12-12. Status: live on Render (durable URL, see §11),
 **not listed** anywhere; direct path proven on mainnet with a real
@@ -6,13 +6,17 @@ Date: 2026-12-12. Status: live on Render (durable URL, see §11),
 payments reached the owner) but the server answered 502 because the
 CoinGecko feed was rate-limited — fixed 2026-12-12 (fetch-before-settle
 + price cache + Binance fallback + discovery docs); needs a redeploy
-and one fresh facilitator test.
-All facts about facilitators below were checked live on 2026-12-12 (their public
+and one fresh facilitator test. **Base rail added 2026-12-12 in
+`server.py` (code only, tested locally, NOT yet deployed):** the 402
+now offers Solana USDC and Base USDC side by side, both settled by the
+PayAI facilitator, plus Bazaar discovery metadata. All facts about
+facilitators below were checked live on 2026-12-12 (their public
 `/supported` and `/health` endpoints). Prices and addresses are the project's own.
 
 ## 1. What we are selling
 
-Live market data to AI agents, per query, paid in **USDC on Solana**:
+Live market data to AI agents, per query, paid in **USDC — on Solana
+or on Base** (buyer's choice; same price on both rails):
 
 | Endpoint | Price (USDC) | Price (base units, 6 decimals) |
 |---|---|---|
@@ -23,13 +27,20 @@ Live market data to AI agents, per query, paid in **USDC on Solana**:
 | `GET /v1/market/fear-greed` | $0.002 | 2,000 |
 | `GET /v1/market/overview` | $0.020 | 20,000 |
 
-Receiving wallet (public address, given by the owner on 2026-12-12):
+Receiving wallets (public addresses, given by the owner on 2026-12-12):
 
-```
-wSUN3w2Jj4daKDtejoS9Xj5z81HeoWZznJvEFeJhkVu
-```
+| Rail | Network (x402 v1) | Receiving address | Asset |
+|---|---|---|---|
+| Solana | `solana` | `wSUN3w2Jj4daKDtejoS9Xj5z81HeoWZznJvEFeJhkVu` | USDC mint `EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v` (6 decimals) |
+| Base | `base` | `0x5101fcdb7f9b13674b582a0ea622652783121873` | USDC on Base `0x833589fCD6eDb6E08f4c7C32D4f71b54bd029029` (6 decimals) |
 
-USDC mint on Solana mainnet: `EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v` (6 decimals).
+The Base address is the owner's EVM address (same key as his
+Ethereum address — EVM chains share one address per key). Verified
+format 2026-12-12 (0x + 40 hex); 0 ETH balance on Base at check time,
+which is fine for receiving — a payee needs no ETH to receive USDC.
+Never share the seed phrase or private key of either wallet with
+anyone, including this project. Only the public addresses above are
+used, in the open, in the 402 responses.
 
 ## 2. Does x402 support Solana? Yes — but not through Coinbase's facilitator
 
@@ -42,17 +53,20 @@ on-chain, then the server serves the data.
 
 ### Facilitators — checked live 2026-12-12
 
-| Facilitator | URL | Solana mainnet (`solana`, v1 `exact`) | Verdict |
-|---|---|---|---|
-| **PayAI** | `https://facilitator.payai.network` | **Yes.** `/supported` lists v1 `exact` on `solana`, fee payer `CjNFTjvBhbJJd2B5ePPMHRLx1ELZpa8dwQgGL727eKww`. `/health` returns `{"status":"ok"}`. | **Use this one.** Also runs the PayAPI Market / Bazaar catalog, so a working endpoint can be listed there. |
-| **Coinbase CDP / x402.org** | `https://x402.org/facilitator` | **No, for v1 mainnet.** `/supported` lists v1 `exact` only on `base-sepolia` and `solana-devnet`. (v2 lists Solana mainnet as `solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1`, but v2 is a different protocol version.) | Do **not** use for Solana mainnet v1. Use it only to test on `solana-devnet`. |
-| **Consensus** | `https://facilitator.canister.software` | Yes — v2 `exact` on `solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp` (mainnet) and `solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1` (devnet), fee payer `J6EHzeiWxrffitfscuaZty9A9AKQVPte7G9VEoHubuGw`. | Backup option (v2 only). |
-| **Meridian** | on-chain program `Ro6hz1smrm5zDh73849eDqKna9dE1EkPsWekAB5rBWm` | Live on mainnet-beta, settles USDC via `transfer_with_authorization`. | A Solana-native program, not a hosted facilitator API. More work, no hosted verify/settle REST. Not needed while PayAI works. |
-| **tiny.place** | `https://api.tiny.place` | Settles on Solana in SOL or USDC, with its own signed-authorization format. | A marketplace facilitator, not a generic x402 facilitator for our own endpoints. Not used. |
+| Facilitator | URL | Solana mainnet (`solana`, v1 `exact`) | Base mainnet (`base`, v1 `exact`) | Verdict |
+|---|---|---|---|---|
+| **PayAI** | `https://facilitator.payai.network` | **Yes.** `/supported` lists v1 `exact` on `solana`, fee payer `CjNFTjvBhbJJd2B5ePPMHRLx1ELZpa8dwQgGL727eKww`. `/health` returns `{"status":"ok"}`. | **Yes.** `/supported` lists v1 `exact` on `base` (and v2 `exact` on `eip155:8453`). Its `extensions` list includes `bazaar`. | **Use this one for both rails.** Also runs the PayAPI Market / Bazaar catalog, so a working endpoint can be listed there. |
+| **Coinbase CDP / x402.org** | `https://x402.org/facilitator` | **No, for v1 mainnet.** `/supported` lists v1 `exact` only on `base-sepolia` and `solana-devnet`. (v2 lists Solana mainnet as `solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1`, but v2 is a different protocol version.) | **No — neither v1 nor v2.** `/supported` lists Base only as `base-sepolia` (v1) and `eip155:84532` (v2). There is no `base` (v1) and no `eip155:8453` (v2) entry at all. | Do **not** use for Base mainnet. This is the gap the task asked to check: Coinbase cannot settle Base mainnet today, so the CDP facilitator cannot be the Base rail and cannot index us in the Coinbase Bazaar via a Base settlement. Use it only to test on `base-sepolia` / `solana-devnet`. |
+| **Consensus** | `https://facilitator.canister.software` | Yes — v2 `exact` on `solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp` (mainnet) and `solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1` (devnet), fee payer `J6EHzeiWxrffitfscuaZty9A9AKQVPte7G9VEoHubuGw`. | Not checked — v2 only, not needed while PayAI works. | Backup option (v2 only). |
+| **Meridian** | on-chain program `Ro6hz1smrm5zDh73849eDqKna9dE1EkPsWekAB5rBWm` | Live on mainnet-beta, settles USDC via `transfer_with_authorization`. | — | A Solana-native program, not a hosted facilitator API. More work, no hosted verify/settle REST. Not needed while PayAI works. |
+| **tiny.place** | `https://api.tiny.place` | Settles on Solana in SOL or USDC, with its own signed-authorization format. | — | A marketplace facilitator, not a generic x402 facilitator for our own endpoints. Not used. |
 
-**Conclusion: the standard, working path is x402 v1 + PayAI facilitator + Solana
-mainnet.** No account, no API key, no private key is needed on the server side.
-The server never holds a wallet and never pays gas.
+**Conclusion: the standard, working path is x402 v1 + PayAI facilitator,
+for Solana mainnet AND for Base mainnet.** No account, no API key, no
+private key is needed on the server side. The server never holds a
+wallet and never pays gas. The Coinbase CDP facilitator settles
+neither Solana mainnet nor Base mainnet on v1 — it is testnet-only
+for both (base-sepolia, solana-devnet).
 
 ## 3. The payment flow (x402 v1, Solana)
 
@@ -88,6 +102,9 @@ Agent (buyer)                    AgentPay server                 PayAI facilitat
 
 `GET /v1/crypto/price?symbol=BTC` without payment returns **HTTP 402** with a JSON
 body (x402 v1 shape). `maxAmountRequired` is in USDC base units (6 decimals).
+Since 2026-12-12 the 402 lists **two** `accepts` entries — Solana first,
+Base second — same price ($0.002), same endpoint. Each entry carries the
+Bazaar discovery info for its rail in the v1 `outputSchema` field (see §3.4).
 
 ```json
 {
@@ -108,22 +125,42 @@ body (x402 v1 shape). `maxAmountRequired` is in USDC base units (6 decimals).
         "name": "USDC",
         "version": "2",
         "feePayer": "CjNFTjvBhbJJd2B5ePPMHRLx1ELZpa8dwQgGL727eKww"
-      }
+      },
+      "outputSchema": { "...": "Bazaar discovery info, see §3.4" }
+    },
+    {
+      "scheme": "exact",
+      "network": "base",
+      "maxAmountRequired": "2000",
+      "resource": "https://api.agentpay.markets/v1/crypto/price?symbol=BTC",
+      "description": "Live BTC price in USD — AgentPay Markets",
+      "mimeType": "application/json",
+      "payTo": "0x5101fcdb7f9b13674b582a0ea622652783121873",
+      "maxTimeoutSeconds": 60,
+      "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bd029029",
+      "extra": {
+        "name": "USD Coin",
+        "version": "2"
+      },
+      "outputSchema": { "...": "Bazaar discovery info, see §3.4" }
     }
   ]
 }
 ```
 
 Notes:
-- `network` is the string `solana` (mainnet) in v1. In v2 it is
-  `solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp`.
-- `extra.feePayer` is the PayAI sponsor that pays the SOL fee, taken from
+- `network` is the string `solana` (mainnet) or `base` (mainnet) in v1. In v2
+  they are `solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp` and `eip155:8453`.
+- Solana `extra.feePayer` is the PayAI sponsor that pays the SOL fee, taken from
   PayAI's live `/supported` response. It must be re-read from `/supported`
   at deploy time, not hard-coded forever — the facilitator can rotate it.
+- Base `extra.name` is exactly `"USD Coin"`: PayAPI Market requires that
+  string on Base USDC ("a URL that does not already answer a Base x402
+  challenge is refused on the spot").
 - `maxTimeoutSeconds: 60` — the signed payment is only valid for 60 seconds.
-- One 402 lists one rail here (Solana only). A second entry could offer Base
-  (EVM, `payTo` = a 0x address) if the owner ever adds one. Today there is no
-  Base address, so there is no Base rail.
+- The server routes a payment to the rail its payload names
+  (`paymentPayload.network`): `"solana"` → the Solana requirements,
+  `"base"` → the Base requirements. An unknown network is refused with 402.
 
 ### 3.2 What the buyer's agent must send
 
@@ -150,6 +187,44 @@ sign this automatically from the 402 response — the agent author does not
 hand-craft it. Reference clients that already do this: `nirholas/x402-research`
 and `nirholas/x402-activities` (open-source Express servers selling data over
 x402 on Solana + Base).
+
+### 3.2b The Base rail (EVM, EIP-3009)
+
+On Base the buyer does **not** sign a Solana transaction. Instead the
+buyer signs an **EIP-3009 `transferWithAuthorization`** (EIP-712) that
+authorizes a transfer of `maxAmountRequired` base units of Base USDC
+(`0x833589fCD6eDb6E08f4c7C32D4f71b54bd029029`) to the Base `payTo`
+address. The v1 payload shape:
+
+```json
+{
+  "x402Version": 1,
+  "scheme": "exact",
+  "network": "base",
+  "payload": {
+    "signature": "0x...",
+    "authorization": {
+      "from": "0x<buyer>",
+      "to": "0x833589fCD6eDb6E08f4c7C32D4f71b54bd029029",
+      "value": "2000",
+      "validAfter": "0",
+      "validBefore": "<unix timestamp>",
+      "nonce": "0x<32 random bytes>"
+    }
+  }
+}
+```
+
+The server forwards the payload unchanged to the PayAI facilitator
+(`POST /verify`, then `POST /settle`, same endpoints and body shape as
+the Solana rail — only `paymentRequirements.network` differs). The
+facilitator submits the authorized transfer on-chain and pays the Base
+gas itself, so the buyer needs USDC only, no ETH, to pay. Standard x402
+client libraries build and sign this automatically from the 402 response.
+**Direct mode (`--direct`) is Solana-only**: there is no direct on-chain
+verification path for Base in `server.py` — a Base payment always goes
+through the facilitator. A Base payload sent to a server running in
+`--direct` mode is refused with 402.
 
 ### 3.3 How the server verifies the payment
 
@@ -192,6 +267,46 @@ already broadcast. It is weaker than the facilitator path (no atomic
 verify-then-settle, no fee-payer sponsorship, the buyer must pay their own
 SOL fee and must create the recipient's token account first if missing) and
 is meant for testing and emergencies, not as the main production path.
+It is Solana-only: there is no direct path for Base.
+
+### 3.4 Bazaar discovery metadata — what we declare, what it does NOT do
+
+Source: the x402 Bazaar extension spec (`@x402/extensions/bazaar`,
+`docs.x402.org/extensions/bazaar`), read 2026-12-12.
+
+How cataloging works:
+1. The **server declares** discovery metadata on its route: each 402
+   accepts entry carries it in the v1 `outputSchema` field (`input`:
+   HTTP method + query params; `output`: JSON schema + a real example),
+   and `/.well-known/x402` publishes it again plus service metadata
+   (`serviceName` "AgentPay Markets", tags `crypto`, `stocks`,
+   `memecoin`, `market-data`, `x402`). In v1 there is no sanctioned
+   place for serviceName/tags inside the 402 body itself, so they live
+   in the discovery document, not in the 402.
+2. The **paying client must echo** the extension into the payment
+   payload. A server-side declaration alone catalogs nothing if no
+   paying client echoes it.
+3. The **facilitator catalogs** the resource when a payment carrying
+   the extension **settles** through it (verify alone is not enough).
+   It may answer with an `EXTENSION-RESPONSES` header
+   (`bazaar.status`: `success` / `processing` / `rejected` +
+   `rejectedReason`). Its absence carries no signal — some facilitators
+   do not emit the header at all.
+4. Cataloging is a **facilitator implementation detail**. PayAI lists
+   `bazaar` in its live `/supported` extensions, so a payment settled
+   through PayAI can land in PayAI's catalog (PayAPI Market / Bazaar).
+   The **Coinbase Bazaar** (Agentic.Market) is the CDP facilitator's
+   catalog: it only indexes payments settled through the CDP
+   facilitator, which settles neither Solana mainnet nor Base mainnet
+   today (see §2) — so Coinbase Bazaar indexing is **not achievable
+   right now**, and nothing in this repo claims otherwise. If the CDP
+   facilitator later adds mainnet settlement, a payment settled through
+   it (on either rail) is what would index us there.
+
+What is true today (2026-12-12): the metadata is declared in
+`server.py` (both accepts entries + `/.well-known/x402`), tested
+locally. **No listing exists anywhere** — no payment carrying the
+extension has ever settled, so no facilitator has cataloged anything.
 
 ## 4. The receiving address — checked live 2026-12-12
 
@@ -216,14 +331,17 @@ Files in this folder:
   small HTTP server that:
   - serves `GET /v1/crypto/price?symbol=BTC|ETH|SOL|DOGE|XRP|ADA` (live
     price from the public CoinGecko API, no key),
-  - returns HTTP 402 with the Solana USDC payment requirements when no
-    `X-PAYMENT` header is present,
+  - returns HTTP 402 with the payment requirements for **two rails**
+    when no `X-PAYMENT` header is present: Solana USDC and Base USDC,
+    same $0.002 price, both settled by the PayAI facilitator; the
+    payment is routed to the rail its payload names (`network` field),
   - verifies + settles the payment through the PayAI facilitator, then
     returns the live price JSON,
-  - supports `--direct` mode: verifies a submitted transaction signature
-    directly against the public Solana RPC instead of the facilitator.
+  - supports `--direct` mode: verifies a submitted Solana transaction
+    signature directly against the public Solana RPC instead of the
+    facilitator (Solana rail only — Base has no direct path).
   - Run: `python3 server.py` (port 4021). Test: `curl localhost:4021/v1/crypto/price?symbol=BTC`
-    → expect HTTP 402.
+    → expect HTTP 402 with two `accepts` entries.
   - **Hardened 2026-12-12 ~13:00 CET:** direct on-chain verification
     now tries two public RPCs in order
     (`api.mainnet-beta.solana.com`, then `solana-rpc.publicnode.com`)
@@ -244,6 +362,28 @@ Files in this folder:
     `GET /openapi.json` and `GET /.well-known/x402`. Tested locally
     (see §7); NOT yet deployed — needs a push to GitHub (Render
     redeploys automatically from main).
+  - **Base rail added 2026-12-12 (~14:00 CET), code only, tested
+    locally, NOT yet deployed:** `server.py` now offers a second 402
+    entry — USDC on Base, `payTo`
+    `0x5101fcdb7f9b13674b582a0ea622652783121873`, same $0.002 price,
+    settled by PayAI (v1 `exact` on `base`, checked live). The
+    Coinbase CDP facilitator was checked live the same day and does
+    NOT settle Base mainnet (v1: base-sepolia only; v2: eip155:84532
+    only) — it is not used for either rail. Bazaar discovery metadata
+    added: each 402 accepts entry carries `outputSchema` (v1 format),
+    and `/.well-known/x402` publishes service metadata
+    (`serviceName`, tags) plus `extensions.bazaar.discoverable: true`.
+    Local tests (port 4041, no funds moved): no payment → 402 with
+    both accepts entries (Solana + Base, correct payTo/asset/amount,
+    `outputSchema` present on both); `/health` 200 mentioning both
+    networks; `/openapi.json` and `/.well-known/x402` 200 mentioning
+    both networks; bogus Base X-PAYMENT → 402 with the facilitator's
+    own reason (`invalid_exact_evm_signature` — proving the Base rail
+    reaches the live PayAI facilitator and it parses the Base
+    requirements); bogus Solana X-PAYMENT → 402 (regression OK);
+    unknown symbol → 400; `settled.json` unchanged by the bogus tests.
+    Needs: push to GitHub (Render redeploys automatically) + a funded
+    Base buyer test + resubmission to x402scan and PayAPI Market.
 - `buyer.py` — the real x402 buyer client (needs the project's venv:
   `.venv/bin/python buyer.py ...`). Reads the 402, builds the canonical
   3-instruction exact-SVM transaction (SetComputeUnitLimit 8000,
@@ -384,6 +524,26 @@ market-data feed). All of those are deployment work, listed below.
   confirms the cause (`InvalidAccountData` on the transfer: the buyer's
   USDC token account does not exist).
 
+### Base rail, tested locally 2026-12-12 ~14:00 CET (no funds moved)
+
+`server.py` on port 4041, 6 checks, all passed:
+- `/health` → 200, `networks: ["solana", "base"]`, `base.payTo` =
+  `0x5101fcdb7f9b13674b582a0ea622652783121873`.
+- No payment → 402 with **two** accepts entries: Solana (payTo =
+  owner's Solana address, asset = Solana USDC mint) and Base (payTo =
+  owner's 0x address, asset = Base USDC, `extra.name` exactly
+  `"USD Coin"`, `maxAmountRequired` 2000); `outputSchema` present on
+  both entries.
+- `/openapi.json` → 200, mentions Base; `/.well-known/x402` → 200,
+  `networks: ["solana", "base"]`, `service` metadata present,
+  `extensions.bazaar.discoverable: true`, both rails listed.
+- Bogus Base X-PAYMENT (zeroed EIP-3009 authorization) → 402 with the
+  facilitator's own reason (`invalid_exact_evm_signature`) — proves
+  the Base rail reaches the live PayAI facilitator and it parses the
+  Base requirements; no data served, no payment attempted.
+- Bogus Solana X-PAYMENT → 402 (regression OK). Unknown symbol → 400.
+- `settled.json` unchanged by the bogus tests (1 signature, 0 payloads).
+
 ## 8. Smallest next step to the first real paid query
 
 1. **Fund the receiving address once** (a few cents of SOL + a tiny USDC
@@ -408,8 +568,16 @@ market-data feed). All of those are deployment work, listed below.
    price. Check the USDC arrives in the wallet. Cost: $0.002 + a fraction of
    a cent of fees (paid by the facilitator's fee payer).
    **Direct path: DONE 2026-12-12 ~12:08 CET** (HTTP 200, BTC 47,658 $).
-   **Facilitator path: pending** — procedure in `BUYER-TEST.md`; needs a
-   buyer keypair holding ≥ 0.002 USDC on mainnet.
+   **Facilitator path: DONE 2026-12-12 ~13:01 CET** — after the fixed server
+   was redeployed on Render, `buyer.py` (test keypair funded by the owner
+   with 0.01 USDC) paid via X-PAYMENT through the PayAI facilitator and got
+   **HTTP 200, live BTC 47,640.19 $ (+1.47%, source Binance)**. Settlement
+   verified on-chain the same day: settled_tx
+   `3z6CdGs6CyVHFY8xrXYqBPzGYZizHmB5hLbYPCWPV6PLAtdRR2AZTg9CkLK2g8nRHw27rSR7bd1jHkeLJF39kuZ3`,
+   no error, buyer 0.006 → 0.004 USDC, owner +0.002 USDC. (Two earlier
+   facilitator payments on 12 Dec settled but returned 502 because the
+   CoinGecko feed was rate-limited after settling — the bug the fixed server
+   corrects by fetching the price before settling.)
 5. **Only then list it**: submit the public URL to x402scan
    (`https://www.x402scan.com/resources/register`) and PayAPI Market
    (`https://payapi.market/list`), which both verify the endpoint answers 402.
@@ -419,13 +587,25 @@ market-data feed). All of those are deployment work, listed below.
 
 ## 12. Listing status — x402scan REFUSED, PayAPI still blocked (2026-12-12 ~13:15 CET)
 
-- **x402scan (`https://www.x402scan.com/resources/register`)** — the
+- **x402scan (`https://www.x402scan.com/resources/register`)** — first
   submission was **refused with "No discovery document found"**: the
   origin served 404 for `/openapi.json`, `/.well-known/x402` and
-  `/.well-known/mpp`. The fix is in `server.py` now (both
-  `/openapi.json` and `/.well-known/x402` are served, tested locally
-  2026-12-12 ~13:30 CET) — it needs a push to GitHub (Render redeploys
-  automatically) and then a resubmission of the Render URL.
+  `/.well-known/mpp`. The fix was deployed (both docs now served, verified
+  live 200 on the Render URL). **Resubmission 2026-12-12 ~14:05 CET was
+  refused again, for a NEW reason**: `success:false`,
+  `error.type:"parseErrors"`, `parseErrors:["x402 v1 response detected —
+  migrate to v2 spec"]`. The discovery-document check now passes, but
+  x402scan requires **x402 v2** and the server only speaks v1. Two
+  additional warnings were returned: `SCHEMA_INPUT_MISSING` and
+  `SCHEMA_OUTPUT_MISSING` (the 402 `accepts` entry has no
+  `outputSchema.input` / `outputSchema.output`), plus
+  `X402_VERSION_V1_NOT_SUPPORTED` ("not supported by agentcash"). Listing
+  on x402scan therefore needs a server upgrade to x402 v2 (new payload
+  format, v2 facilitator calls, network IDs such as
+  `solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp` for mainnet) plus
+  input/output schemas in the 402 response. Submitting the bare origin
+  URL instead returns `notInSpec` ("endpoint not listed in the origin's
+  openapi.json") — the endpoint URL itself is the correct submission.
 - **PayAPI Market (`https://payapi.market/list`)** — its own page states:
   (a) a durable URL is required; "ephemeral hosts (trycloudflare, ngrok,
   sslip, random zrok shares)" and "sandbox and tunnel hosts are blocked";
@@ -438,11 +618,21 @@ market-data feed). All of those are deployment work, listed below.
   decides the submit"). Listing on PayAPI therefore needs, in order: a
   durable Render domain, then a Base rail (owner provides a 0x address
   and the 402 lists a second Base entry), then submission.
-  **Update:** the durable Render domain now exists; the Base rail is
-  still missing.
+  **Update 2026-12-12 ~14:00 CET:** the durable Render domain exists
+  AND the Base rail now exists in `server.py` (code only, tested
+  locally, not yet deployed): the 402 answers a Base challenge with
+  `payTo 0x5101fcdb7f9b13674b582a0ea622652783121873`, asset Base USDC,
+  `extra.name` exactly `"USD Coin"`. Remaining for submission: push to
+  GitHub → Render redeploy → verify the live 402 shows the Base entry →
+  submit. A funded Base buyer test is still unproven (see §13).
 - **Agentic.Market / Bazaar** — indexes automatically after the first
   settled mainnet payment through a facilitator. That requires the
-  facilitator-path test (step 4 above) to pass first.
+  facilitator-path test (step 4 above) to pass first. See §3.4 for how
+  Bazaar cataloging actually works — and its limit: the Coinbase Bazaar
+  only indexes payments settled through the CDP facilitator, which
+  settles neither Solana mainnet nor Base mainnet today, so Coinbase
+  Bazaar indexing is not achievable right now; PayAI's catalog is the
+  realistic one (PayAI lists `bazaar` in its `/supported` extensions).
 
 ## 13. What remains for 100% — with who must do each
 
@@ -450,8 +640,10 @@ market-data feed). All of those are deployment work, listed below.
 |---|---|---|---|
 | 1 | Durable hosting: free Render account (once, in the browser), deploy `server.py` there, stable domain + TLS | Owner (creates the account); Muse deploys | **Done 2026-12-12** — live at `https://agentpay-x402-solana.onrender.com` |
 | 2 | Funded mainnet buyer run: a buyer keypair with ≥ 0.002 USDC pays via `buyer.py` and gets HTTP 200 (facilitator path) | Owner (funds the test keypair from his own wallet; Muse runs the client) | **Settle proven** (2 payments, buyer 0.01 → 0.006 USDC); **200-after-settle pending** redeploy of the fixed server + one fresh run (buyer has 0.006 USDC left = 3 queries) |
-| 3 | List on x402scan after (1) | Muse | **Resubmit after redeploy** — was refused ("No discovery document found"); discovery docs now in `server.py` |
-| 4 | List on PayAPI Market after (1) + a Base rail (owner's 0x address) | Owner (0x address); Muse submits | Blocked by no Base address (durable URL now exists) |
+| 2b | Funded mainnet buyer run (Base): a Base buyer wallet with ≥ 0.002 USDC (+ a little ETH for safety) pays via an EIP-3009 x402 client and gets HTTP 200 | Owner (funds a Base test wallet from his own wallet; Muse runs the client) | **Not started — no funded Base buyer exists.** The server side is done in code (not yet deployed). The facilitator pays the settlement gas, so the buyer needs no ETH to pay — a small ETH balance is only a safety net. No Base buyer client script exists yet (`buyer.py` is Solana-only). |
+| 3 | List on x402scan after (1) | Muse | **Resubmitted 2026-12-12 ~14:05 CET — refused again**: discovery doc now passes, but x402scan requires **x402 v2** (server speaks v1). The new `outputSchema` in the 402 accepts entries answers the `SCHEMA_INPUT_MISSING` / `SCHEMA_OUTPUT_MISSING` warnings, but NOT the v1 refusal — that needs a separate v2 server upgrade. |
+| 4 | List on PayAPI Market after (1) + a Base rail (owner's 0x address) | Owner (0x address); Muse submits | **Base rail done in code 2026-12-12** (address `0x5101fcdb7f9b13674b582a0ea622652783121873`, `extra.name` exactly `"USD Coin"`); **submit after the redeploy** verifies the live 402 shows the Base entry |
+| 4b | Bazaar indexing (PayAI catalog) after the first settled payment carrying the bazaar extension | Automatic, once a payment settles | **Not started** — needs a settled payment through PayAI with the extension echoed (see §3.4). Coinbase Bazaar is **not achievable now** (CDP facilitator settles no mainnet rail). |
 | 5 | First real agent buyer (organic discovery) | Market — cannot be forced | After (2)+(3) |
 
 Nothing above needs the owner's seed phrase or private key, and no step
@@ -464,11 +656,13 @@ which lands in his own receiving address.
   `server.py`): the buyer sends USDC straight to the address, then calls the
   endpoint with the transaction signature; the server verifies it on-chain.
   No facilitator needed, but the buyer must pay their own SOL fee and the
-  UX is worse (two steps, no standard client libraries).
-- **Add a Base (EVM) rail**: if the owner provides a 0x address, the same
-  endpoint can list a second 402 entry (USDC on Base, EIP-3009) settled by
-  the Coinbase facilitator. That doubles the buyer pool (most x402 buyers
-  today hold USDC on Base).
+  UX is worse (two steps, no standard client libraries). Solana only.
+- **Base (EVM) rail: DONE in code 2026-12-12** (see §1, §3.1, §3.2b): the
+  endpoint lists a second 402 entry (USDC on Base, EIP-3009) settled by
+  the PayAI facilitator. It doubles the buyer pool (most x402 buyers
+  today hold USDC on Base) and unblocks the PayAPI Market listing (see
+  §12). Not yet deployed — needs a push to GitHub + a funded Base buyer
+  test.
 - **API-key subscription as a stopgap**: sell monthly access for fiat/crypto
   manually until the x402 flow is proven. Slower, but it works today.
 
@@ -556,3 +750,14 @@ which lands in his own receiving address.
   Needs: push `server.py` to GitHub (Render redeploys automatically) +
   one fresh facilitator test (buyer has 0.006 USDC left) + resubmit to
   x402scan.
+- **Update 12 Dec 2026 ~14:00 CET — Base rail + Bazaar metadata added
+  in `server.py`, code only, NOT yet deployed:** the 402 now offers
+  Solana USDC and Base USDC (same $0.002), both settled by PayAI;
+  each accepts entry carries Bazaar discovery info in `outputSchema`
+  (v1 format); `/.well-known/x402` publishes both rails + service
+  metadata. Tested locally (port 4041): 402 with both entries, bogus
+  Base X-PAYMENT → 402 `invalid_exact_evm_signature` (proves the Base
+  rail reaches the live PayAI facilitator). Needs: push to GitHub →
+  Render redeploy → verify the live 402 shows both entries → a funded
+  Base buyer test → resubmit to x402scan (which now refuses v1 anyway,
+  see §12) and PayAPI Market.

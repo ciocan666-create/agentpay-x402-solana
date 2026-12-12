@@ -7,24 +7,33 @@ Python 3 standard library only — no pip installs needed.
 
 What it does
 ------------
-* GET /v1/crypto/price?symbol=BTC  -> HTTP 402 with x402 v1 payment terms
-  when no X-PAYMENT header is present. The 402 lists TWO rails:
-  Solana USDC (payTo = owner's Solana wallet) and Base USDC
-  (payTo = owner's Base 0x wallet). Same price: $0.002 per query.
-* Same request with a valid X-PAYMENT header -> the payment is verified
+* GET /v1/crypto/price?symbol=BTC  -> HTTP 402 with x402 payment terms
+  when no payment header is present. The 402 is DUAL-STACK (v1 + v2,
+  added 2026-12-12 because x402scan requires v2):
+  - Body: x402 v1 JSON, {"x402Version": 1, "accepts": [...]} — the two
+    v1 rails (Solana USDC, Base USDC) the proven v1 flow uses.
+  - PAYMENT-REQUIRED header: base64 x402 v2 PaymentRequired object,
+    {"x402Version": 2, "resource": {...}, "accepts": [...]} — the same
+    two rails in v2 form (CAIP-2 networks, "amount" instead of
+    "maxAmountRequired", input/output schemas).
+  v2 payments arrive in the PAYMENT-SIGNATURE header and are verified /
+  settled through the PayAI facilitator's v2 calls (PayAI lists v2
+  exact on solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp AND eip155:8453 —
+  checked live 2026-12-12). The Coinbase CDP facilitator settles NO
+  mainnet rail on v1 or v2 (Base only base-sepolia / eip155:84532,
+  Solana only solana-devnet / solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1),
+  so it is not used for either rail.
+* Same request with a valid payment header -> the payment is verified
   (facilitator verify — no funds move), the live price is fetched, and
-  only then is the payment settled through the PayAI x402 facilitator
-  (which supports Solana mainnet AND Base mainnet on x402 v1).
+  only then is the payment settled through the PayAI x402 facilitator.
   Fetch-before-settle: a buyer must never pay and then get a 502 because
   the price feed failed (that bug cost two real 0.002 USDC payments on
   2026-12-12). Prices are cached briefly (45 s) and CoinGecko falls back
-  to Binance so the feed survives a 429.
-* The 402 accepts entries carry Bazaar discovery info in the v1
-  `outputSchema` field, so a Bazaar-enabled facilitator can catalog the
-  endpoint when a payment carrying it settles. Declaring it catalogs
-  nothing by itself.
+  to Binance so the feed survives a 429. The 200 response carries BOTH
+  settlement headers: X-PAYMENT-RESPONSE (v1) and PAYMENT-RESPONSE (v2).
 * GET /openapi.json and GET /.well-known/x402 serve machine-readable
-  discovery documents (required by x402 catalogs such as x402scan).
+  discovery documents (required by x402 catalogs such as x402scan);
+  both now describe v1 and v2.
 * --direct mode: instead of the facilitator, verify a submitted Solana
   transaction signature directly against the public Solana RPC
   (getTransaction, jsonParsed). Fallback / testing path only, Solana only.
@@ -87,7 +96,7 @@ FEE_PAYER = "CjNFTjvBhbJJd2B5ePPMHRLx1ELZpa8dwQgGL727eKww"
 
 # --- Base rail (EVM) — added 2026-12-12 ---
 BASE_PAY_TO = "0x5101fcdb7f9b13674b582a0ea622652783121873"  # owner's Base (EVM) wallet
-BASE_USDC = "0x833589fCD6eDb6E08f4c7C32D4f71b54bd029029"  # USDC on Base (6 decimals)
+BASE_USDC = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"  # USDC on Base (6 decimals)
 BASE_NETWORK = "base"  # x402 v1 network id for Base mainnet
 # PayAI settles v1 exact on "base" too — checked live 2026-12-12, its
 # /supported lists v1 exact on "base" and v2 exact on "eip155:8453", and
@@ -96,6 +105,21 @@ BASE_NETWORK = "base"  # x402 v1 network id for Base mainnet
 # settle Base mainnet — checked live 2026-12-12, its /supported lists
 # Base only as base-sepolia (v1) and eip155:84532 (v2). It is NOT used
 # for either rail; that gap is documented in SPEC.md §2.
+
+# --- x402 v2 (CAIP-2 network ids) — added 2026-12-12 ---
+# x402scan requires v2 ("x402 v1 response detected — migrate to v2
+# spec"). v2 uses CAIP-2 network ids and "amount" instead of
+# "maxAmountRequired"; the rest of the terms are identical to v1.
+SOLANA_NETWORK_V2 = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp"  # Solana mainnet
+BASE_NETWORK_V2 = "eip155:8453"  # Base mainnet (chain id 8453)
+# PayAI settles v2 exact on BOTH mainnet rails — checked live
+# 2026-12-12, its /supported lists v2 exact on
+# "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp" (fee payer CjNFTjvB...)
+# and "eip155:8453", and "bazaar" in its extensions. The Coinbase CDP
+# facilitator settles NO mainnet rail on v2 either (Base only
+# eip155:84532, Solana only solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1,
+# both testnets), so it is not used. Consensus is a v2-only backup
+# (solana mainnet v2, fee payer J6EHzeiW...); see SPEC.md §2.
 
 # Bazaar discovery metadata (x402 Bazaar extension, @x402/extensions/bazaar).
 # x402 v1 carries discovery info in PaymentRequirements.outputSchema (v2
@@ -327,6 +351,107 @@ def payment_required_response(resource_url: str) -> tuple[int, dict]:
     }
 
 
+# --------------------------------------------------------------------------
+# x402 v2 — same two rails, CAIP-2 networks, "amount", input/output schemas
+# --------------------------------------------------------------------------
+
+def payment_requirements_v2_solana(resource_url: str) -> dict:
+    """The x402 v2 'accepts' entry for this endpoint (Solana USDC).
+
+    v2 differences from the v1 entry: network is the CAIP-2 id
+    "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp", the price field is
+    "amount" (not "maxAmountRequired"), and resource/description live
+    in the top-level PaymentRequired.resource object, not in each
+    entry. The outputSchema (input + output) is what x402scan's
+    SCHEMA_INPUT_MISSING / SCHEMA_OUTPUT_MISSING warnings asked for.
+    """
+    return {
+        "scheme": "exact",
+        "network": SOLANA_NETWORK_V2,
+        "amount": str(PRICE_BASE_UNITS),
+        "asset": USDC_MINT,
+        "payTo": PAY_TO,
+        "maxTimeoutSeconds": 60,
+        "extra": {
+            "name": "USDC",
+            "version": "2",
+            "feePayer": FEE_PAYER,
+        },
+        "outputSchema": bazaar_output_schema(_symbol_from_resource(resource_url)),
+    }
+
+
+def payment_requirements_v2_base(resource_url: str) -> dict:
+    """The x402 v2 'accepts' entry for this endpoint (USDC on Base)."""
+    return {
+        "scheme": "exact",
+        "network": BASE_NETWORK_V2,
+        "amount": str(PRICE_BASE_UNITS),
+        "asset": BASE_USDC,
+        "payTo": BASE_PAY_TO,
+        "maxTimeoutSeconds": 60,
+        "extra": {
+            "name": "USD Coin",
+            "version": "2",
+        },
+        "outputSchema": bazaar_output_schema(_symbol_from_resource(resource_url)),
+    }
+
+
+def payment_requirements_v2_all(resource_url: str) -> list:
+    """Both rails in v2 form: Solana first, Base second."""
+    return [
+        payment_requirements_v2_solana(resource_url),
+        payment_requirements_v2_base(resource_url),
+    ]
+
+
+def payment_required_v2(resource_url: str, error: str | None = None) -> dict:
+    """The x402 v2 PaymentRequired object, sent base64 in the
+    PAYMENT-REQUIRED response header (the canonical v2 transport).
+
+    Resource metadata lives in the top-level "resource" object
+    (ResourceInfo: url, description, mimeType, serviceName, tags);
+    the Bazaar extension is declared at top level, per
+    @x402/extensions/bazaar (v2 uses extensions.bazaar; v1 used
+    outputSchema). Declaring it catalogs nothing by itself — see
+    the Bazaar note in the module docstring.
+    """
+    symbol = _symbol_from_resource(resource_url)
+    body = {
+        "x402Version": 2,
+        "resource": {
+            "url": resource_url,
+            "description": "Live crypto price in USD — AgentPay Markets",
+            "mimeType": "application/json",
+            "serviceName": BAZAAR_SERVICE_NAME,
+            "tags": BAZAAR_TAGS,
+        },
+        "accepts": payment_requirements_v2_all(resource_url),
+        "extensions": {
+            "bazaar": {
+                "discoverable": True,
+                "info": bazaar_output_schema(symbol),
+            }
+        },
+    }
+    if error:
+        body["error"] = f"Payment required ({error})"
+    return body
+
+
+def payment_required_headers(resource_url: str, error: str | None = None) -> dict:
+    """The v2 transport header for a 402: base64 PaymentRequired."""
+    encoded = base64.b64encode(
+        json.dumps(payment_required_v2(resource_url, error)).encode()
+    ).decode()
+    return {"PAYMENT-REQUIRED": encoded}
+
+
+def _b64_json(obj: dict) -> str:
+    return base64.b64encode(json.dumps(obj).encode()).decode()
+
+
 def http_post_json(url: str, payload: dict, timeout: int = 20) -> dict:
     req = urllib.request.Request(
         url,
@@ -521,6 +646,73 @@ def settle_via_facilitator(payment_payload: dict, requirements: dict):
     return True, settled, None
 
 
+def verify_v2_via_facilitator(payment_payload: dict, requirements: dict):
+    """Verify only, x402 v2: ask the PayAI facilitator to check the
+    signed v2 payload (PaymentPayload: {"x402Version": 2, "accepted":
+    {...}, "payload": {...}}). No funds move here. Returns
+    (ok: bool, error: str | None). The payload is settled separately,
+    after the price has been fetched — same order as v1.
+
+    The request body mirrors v1 with x402Version 2. If the facilitator
+    ever rejects the v2 shape itself (HTTP 400 / parse error rather
+    than isValid:false), the v2 flow is broken at the facilitator, not
+    at the buyer — the local test suite checks exactly this.
+    """
+    body = {
+        "x402Version": 2,
+        "paymentPayload": payment_payload,
+        "paymentRequirements": requirements,
+    }
+    verified = None
+    for attempt in range(2):
+        try:
+            verified = http_post_json(f"{FACILITATOR_URL}/verify", body)
+            break
+        except Exception as exc:
+            if _is_transient_http_error(exc) and attempt == 0:
+                time.sleep(2)
+                continue
+            return False, f"facilitator verify failed: {exc}"
+    if not verified.get("isValid"):
+        return False, verified.get("invalidReason") or "payment invalid"
+
+    # Idempotency: the same payload must never settle twice.
+    if _payload_key(payment_payload) in SETTLED_PAYLOADS:
+        return False, "payment already used"
+    return True, None
+
+
+def settle_v2_via_facilitator(payment_payload: dict, requirements: dict):
+    """Settle a previously verified v2 payload. Returns (ok, receipt, error).
+
+    Call only after the price is in hand — this is the step that moves
+    the buyer's money, so it must be the last thing before serving data.
+    The v2 SettlementResponse carries success / transaction / network /
+    payer (and amount); the handler maps it onto the same 200 response
+    shape as v1.
+    """
+    body = {
+        "x402Version": 2,
+        "paymentPayload": payment_payload,
+        "paymentRequirements": requirements,
+    }
+    settled = None
+    for attempt in range(2):
+        try:
+            settled = http_post_json(f"{FACILITATOR_URL}/settle", body)
+            break
+        except Exception as exc:
+            if _is_transient_http_error(exc) and attempt == 0:
+                time.sleep(2)
+                continue
+            return False, None, f"facilitator settle failed: {exc}"
+    if not settled.get("success"):
+        return False, None, settled.get("errorReason") or "settlement failed"
+    SETTLED_PAYLOADS.add(_payload_key(payment_payload))
+    _save_settled()
+    return True, settled, None
+
+
 def verify_direct_on_chain(signature: str, requirements: dict):
     """
     Check a submitted Solana transaction signature directly against the
@@ -603,15 +795,21 @@ def openapi_document(host: str) -> dict:
         "openapi": "3.0.3",
         "info": {
             "title": "AgentPay Markets — x402 live market data",
-            "version": "0.2.0",
+            "version": "0.3.0",
             "description": (
                 "Live crypto prices in USD, paid per query in USDC via "
-                "x402 v1 — two rails: Solana (payTo = owner's Solana "
-                "wallet) and Base (payTo = owner's Base 0x wallet). "
-                "GET /v1/crypto/price without payment returns HTTP 402 "
-                "with the payment terms for both rails; repeat the request "
-                "with an X-PAYMENT header carrying the signed payment to "
-                "receive the price. Price: $0.002 USDC per query, either rail."
+                "x402 — DUAL-STACK v1 + v2, two rails: Solana (payTo = "
+                "owner's Solana wallet) and Base (payTo = owner's Base "
+                "0x wallet). GET /v1/crypto/price without payment returns "
+                "HTTP 402: the v1 JSON body (x402Version 1, accepts) plus "
+                "the PAYMENT-REQUIRED header carrying the base64 v2 "
+                "PaymentRequired object (x402Version 2, CAIP-2 networks, "
+                "amount, input/output schemas). Repeat the request with "
+                "an X-PAYMENT header (v1) or a PAYMENT-SIGNATURE header "
+                "(v2) carrying the signed payment to receive the price; "
+                "the 200 response carries X-PAYMENT-RESPONSE and "
+                "PAYMENT-RESPONSE settlement headers. Price: $0.002 USDC "
+                "per query, either rail, either version."
             ),
         },
         "servers": [{"url": base}],
@@ -649,7 +847,14 @@ def openapi_document(host: str) -> dict:
                         },
                         "400": {"description": "Unknown symbol — no price is invented."},
                         "402": {
-                            "description": "Payment required — x402 v1 accepts entries (Solana USDC and Base USDC).",
+                            "description": (
+                                "Payment required — dual-stack: v1 JSON body "
+                                "(x402Version 1, accepts: Solana USDC and "
+                                "Base USDC) plus the PAYMENT-REQUIRED header "
+                                "with the base64 v2 PaymentRequired object "
+                                "(x402Version 2, CAIP-2 networks, amount, "
+                                "input/output schemas)."
+                            ),
                             "content": {
                                 "application/json": {
                                     "schema": {"$ref": "#/components/schemas/PaymentRequired"}
@@ -737,26 +942,37 @@ def x402_discovery_document(host: str) -> dict:
 
     Lists the one paid resource this origin serves, with the exact
     payment terms from the live 402 response — built by the same
-    payment_requirements_all() helper, so it cannot drift from the 402.
-    Both rails are listed. The "service" and "extensions.bazaar" blocks
-    publish the Bazaar discovery metadata: the endpoint is discoverable,
-    but cataloging only happens when a payment carrying the extension
-    settles through a Bazaar-enabled facilitator (PayAI lists "bazaar"
-    in its /supported extensions).
+    payment_requirements_all() / payment_requirements_v2_all() helpers,
+    so it cannot drift from the 402. Both rails are listed, in both
+    protocol versions: v1 fields (x402Version 1, accepts) and v2
+    fields (paymentRequiredV2, acceptsV2, networksV2).
+    The "service" and "extensions.bazaar" blocks publish the Bazaar
+    discovery metadata: the endpoint is discoverable, but cataloging
+    only happens when a payment carrying the extension settles through
+    a Bazaar-enabled facilitator (PayAI lists "bazaar" in its
+    /supported extensions).
     """
     resource_url = f"https://{host}/v1/crypto/price?symbol=BTC"
     accepts = payment_requirements_all(resource_url)
+    accepts_v2 = payment_requirements_v2_all(resource_url)
     return {
         "x402Version": 1,
+        "x402Versions": [1, 2],
         "name": "AgentPay Markets",
         "description": (
-            "Live crypto prices in USD, paid per query in USDC via x402 v1 — "
-            "two rails: Solana and Base."
+            "Live crypto prices in USD, paid per query in USDC via x402 — "
+            "dual-stack v1 + v2, two rails: Solana and Base."
         ),
         "resource": resource_url,
         "accepts": accepts,
         "accepted": accepts,
         "networks": [NETWORK, BASE_NETWORK],
+        "networksV2": [SOLANA_NETWORK_V2, BASE_NETWORK_V2],
+        # v2: the canonical PaymentRequired object (same shape as the
+        # PAYMENT-REQUIRED header on the live 402), plus the v2 accepts
+        # entries on their own for catalogs that read them flat.
+        "paymentRequiredV2": payment_required_v2(resource_url),
+        "acceptsV2": accepts_v2,
         "rails": [
             {
                 "network": NETWORK,
@@ -823,6 +1039,16 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _send_payment_required(self, resource_url: str, error: str | None = None):
+        """Dual-stack 402: the v1 JSON body (proven v1 flow) PLUS the
+        PAYMENT-REQUIRED header carrying the base64 v2 PaymentRequired
+        object. Every 402 from this server carries both, so v1 clients
+        keep working and v2 clients (and x402scan) see v2."""
+        status, body = payment_required_response(resource_url)
+        if error:
+            body["error"] = f"Payment required ({error})"
+        self._send(status, body, payment_required_headers(resource_url, error))
+
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         host = self.headers.get("Host", "localhost:4021")
@@ -835,7 +1061,9 @@ class Handler(BaseHTTPRequestHandler):
                 "price_usdc": PRICE_BASE_UNITS / 1_000_000,
                 "facilitator": FACILITATOR_URL,
                 "mode": "direct" if self.direct_mode else "facilitator",
+                "x402Versions": [1, 2],
                 "networks": [NETWORK, BASE_NETWORK],
+                "networksV2": [SOLANA_NETWORK_V2, BASE_NETWORK_V2],
                 "base": {
                     "network": BASE_NETWORK,
                     "asset": "USDC",
@@ -870,30 +1098,40 @@ class Handler(BaseHTTPRequestHandler):
         # Stable resource URL: symbol only, never the payment signature.
         resource_url = f"http://{host}{parsed.path}?symbol={symbol}"
         all_requirements = payment_requirements_all(resource_url)
-        # The Solana entry, used for direct (Solana-only) verification.
+        all_requirements_v2 = payment_requirements_v2_all(resource_url)
+        # The Solana v1 entry, used for direct (Solana-only) verification.
         # Facilitator payments use the entry matching the payload's network
-        # ("solana" or "base") — picked below, at verify/settle time.
+        # — v1 ("solana"/"base") or v2 (CAIP-2) — picked below, at
+        # verify/settle time.
         requirements = all_requirements[0]
 
         # --- Collect a payment, if one was supplied. ---
+        # v2 clients send PAYMENT-SIGNATURE; v1 clients send X-PAYMENT.
+        # A v2 object inside X-PAYMENT is also accepted (defensive: the
+        # object's own x402Version field decides, not the header name).
         payment_payload = None
-        payment_header = self.headers.get("X-PAYMENT")
-        if payment_header:
+        payment_version = None
+        for header_name, header_version in (("PAYMENT-SIGNATURE", 2), ("X-PAYMENT", 1)):
+            raw = self.headers.get(header_name)
+            if not raw:
+                continue
             try:
-                payment_payload = json.loads(
-                    base64.b64decode(payment_header).decode()
-                )
+                decoded = json.loads(base64.b64decode(raw).decode())
             except Exception:
-                payment_payload = None
+                continue
+            if isinstance(decoded, dict):
+                payment_payload = decoded
+                payment_version = decoded.get("x402Version") or header_version
+                break
         if payment_payload is None:
             # Manual-test convenience: ?payment_signature=<tx signature>
             sig_param = (query.get("payment_signature") or [""])[0]
             if sig_param:
                 payment_payload = {"scheme": "direct", "signature": sig_param}
+                payment_version = 1
 
         if payment_payload is None:
-            status, body = payment_required_response(resource_url)
-            self._send(status, body)
+            self._send_payment_required(resource_url)
             return
 
         # --- A payment was supplied. Order matters (2026-12-12 bug fix):
@@ -903,20 +1141,48 @@ class Handler(BaseHTTPRequestHandler):
         # under one lock so a payment cannot be settled twice by two
         # concurrent requests.
         with _PAYMENT_LOCK:
+            # --- x402 v2 ---
+            # Direct mode has no v2 path (on-chain verification is
+            # Solana-only and v1-shaped); refuse cleanly instead of
+            # misrouting the payload into the v1 direct checker.
+            active_requirements = requirements
+            if payment_version == 2:
+                if self.direct_mode:
+                    self._send_payment_required(
+                        resource_url,
+                        "direct mode does not support x402 v2 payments",
+                    )
+                    return
+                # Route by the network of the requirements the client
+                # accepted (PaymentPayload.accepted.network, CAIP-2).
+                accepted = payment_payload.get("accepted") or {}
+                network = str(accepted.get("network") or "").lower()
+                matched = next(
+                    (r for r in all_requirements_v2 if r["network"] == network),
+                    None,
+                )
+                if matched is None:
+                    self._send_payment_required(
+                        resource_url, "unsupported payment network"
+                    )
+                    return
+                active_requirements = matched
+                ok, error = verify_v2_via_facilitator(payment_payload, matched)
+                if not ok:
+                    self._send_payment_required(resource_url, error)
+                    return
+                is_direct = False
             # Direct payloads ({"scheme": "direct", "signature": ...}) are
             # verified on-chain in any mode; anything else goes to the
             # facilitator, unless the server runs in --direct mode.
             # Direct verification is Solana-only: there is no direct
             # on-chain path for Base (its payments go through the
             # facilitator, which settles v1 exact on "base").
-            active_requirements = requirements
-            if payment_payload.get("scheme") == "direct" or self.direct_mode:
+            elif payment_payload.get("scheme") == "direct" or self.direct_mode:
                 signature = payment_payload.get("signature") or ""
                 ok, error = verify_direct_on_chain(signature, requirements)
                 if not ok:
-                    status, body = payment_required_response(resource_url)
-                    body["error"] = f"Payment required ({error})"
-                    self._send(status, body)
+                    self._send_payment_required(resource_url, error)
                     return
                 is_direct = True
             else:
@@ -928,16 +1194,14 @@ class Handler(BaseHTTPRequestHandler):
                     None,
                 )
                 if matched is None:
-                    status, body = payment_required_response(resource_url)
-                    body["error"] = "Payment required (unsupported payment network)"
-                    self._send(status, body)
+                    self._send_payment_required(
+                        resource_url, "unsupported payment network"
+                    )
                     return
                 active_requirements = matched
                 ok, error = verify_via_facilitator(payment_payload, matched)
                 if not ok:
-                    status, body = payment_required_response(resource_url)
-                    body["error"] = f"Payment required ({error})"
-                    self._send(status, body)
+                    self._send_payment_required(resource_url, error)
                     return
                 is_direct = False
 
@@ -955,37 +1219,47 @@ class Handler(BaseHTTPRequestHandler):
             # --- Settle / record, only now that the data is in hand. ---
             if is_direct:
                 if not record_direct_settlement(signature):
-                    status, body = payment_required_response(resource_url)
-                    body["error"] = "Payment required (signature already used)"
-                    self._send(status, body)
+                    self._send_payment_required(
+                        resource_url, "signature already used"
+                    )
                     return
                 receipt = {"success": True, "transaction": signature,
                            "network": NETWORK}
+            elif payment_version == 2:
+                ok, receipt, error = settle_v2_via_facilitator(
+                    payment_payload, active_requirements
+                )
+                if not ok:
+                    self._send_payment_required(resource_url, error)
+                    return
             else:
                 ok, receipt, error = settle_via_facilitator(
                     payment_payload, active_requirements
                 )
                 if not ok:
-                    status, body = payment_required_response(resource_url)
-                    body["error"] = f"Payment required ({error})"
-                    self._send(status, body)
+                    self._send_payment_required(resource_url, error)
                     return
 
         # --- Paid and settled. Serve the live data. ---
-        receipt_header = base64.b64encode(
-            json.dumps({
-                "success": True,
-                "transaction": receipt.get("transaction"),
-                "network": receipt.get("network", NETWORK),
-                "payer": receipt.get("payer"),
-            }).encode()
-        ).decode()
+        # Both settlement headers: X-PAYMENT-RESPONSE (v1) and
+        # PAYMENT-RESPONSE (v2) carry the same SettlementResponse.
+        receipt_obj = {
+            "success": True,
+            "transaction": receipt.get("transaction"),
+            "network": receipt.get("network", NETWORK),
+            "payer": receipt.get("payer"),
+            "amount": str(PRICE_BASE_UNITS),
+        }
+        receipt_header = _b64_json(receipt_obj)
         price["payment"] = {
             "amount_usdc": PRICE_BASE_UNITS / 1_000_000,
             "settled_tx": receipt.get("transaction"),
             "network": receipt.get("network", NETWORK),
         }
-        self._send(200, price, {"X-PAYMENT-RESPONSE": receipt_header})
+        self._send(200, price, {
+            "X-PAYMENT-RESPONSE": receipt_header,
+            "PAYMENT-RESPONSE": receipt_header,
+        })
 
 
 def main():
@@ -1001,7 +1275,8 @@ def main():
     print(f"  payTo (Solana USDC): {PAY_TO}")
     print(f"  payTo (Base USDC): {BASE_PAY_TO}")
     print(f"  price per query: ${PRICE_BASE_UNITS / 1_000_000:.3f} USDC (either rail)")
-    print(f"  mode: {'direct on-chain verification (Solana only)' if args.direct else 'facilitator ' + FACILITATOR_URL}")
+    print("  x402: dual-stack v1 + v2 (PAYMENT-REQUIRED header, PAYMENT-SIGNATURE)")
+    print(f"  mode: {'direct on-chain verification (Solana only, v1 only)' if args.direct else 'facilitator ' + FACILITATOR_URL}")
     print("  WARNING: reference implementation only — not deployed, no TLS.")
     print("  Replay protection is persisted in settled.json next to this file.")
     try:

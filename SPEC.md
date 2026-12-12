@@ -32,7 +32,7 @@ Receiving wallets (public addresses, given by the owner on 2026-12-12):
 | Rail | Network (x402 v1) | Receiving address | Asset |
 |---|---|---|---|
 | Solana | `solana` | `wSUN3w2Jj4daKDtejoS9Xj5z81HeoWZznJvEFeJhkVu` | USDC mint `EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v` (6 decimals) |
-| Base | `base` | `0x5101fcdb7f9b13674b582a0ea622652783121873` | USDC on Base `0x833589fCD6eDb6E08f4c7C32D4f71b54bd029029` (6 decimals) |
+| Base | `base` | `0x5101fcdb7f9b13674b582a0ea622652783121873` | USDC on Base `0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913` (6 decimals) |
 
 The Base address is the owner's EVM address (same key as his
 Ethereum address — EVM chains share one address per key). Verified
@@ -137,7 +137,7 @@ Bazaar discovery info for its rail in the v1 `outputSchema` field (see §3.4).
       "mimeType": "application/json",
       "payTo": "0x5101fcdb7f9b13674b582a0ea622652783121873",
       "maxTimeoutSeconds": 60,
-      "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bd029029",
+      "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
       "extra": {
         "name": "USD Coin",
         "version": "2"
@@ -193,7 +193,7 @@ x402 on Solana + Base).
 On Base the buyer does **not** sign a Solana transaction. Instead the
 buyer signs an **EIP-3009 `transferWithAuthorization`** (EIP-712) that
 authorizes a transfer of `maxAmountRequired` base units of Base USDC
-(`0x833589fCD6eDb6E08f4c7C32D4f71b54bd029029`) to the Base `payTo`
+(`0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`) to the Base `payTo`
 address. The v1 payload shape:
 
 ```json
@@ -205,7 +205,7 @@ address. The v1 payload shape:
     "signature": "0x...",
     "authorization": {
       "from": "0x<buyer>",
-      "to": "0x833589fCD6eDb6E08f4c7C32D4f71b54bd029029",
+      "to": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
       "value": "2000",
       "validAfter": "0",
       "validBefore": "<unix timestamp>",

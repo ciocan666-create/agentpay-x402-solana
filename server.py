@@ -1,27 +1,33 @@
 #!/usr/bin/env python3
 """
-AgentPay Markets — reference x402 payment server (Solana USDC).
+AgentPay Markets — reference x402 payment server (Solana USDC + Base USDC).
 
 Reference implementation only: not deployed, no private keys, no funds moved.
 Python 3 standard library only — no pip installs needed.
 
 What it does
 ------------
-* GET /v1/crypto/price?symbol=BTC  -> HTTP 402 with x402 v1 Solana USDC terms
-  when no X-PAYMENT header is present.
+* GET /v1/crypto/price?symbol=BTC  -> HTTP 402 with x402 v1 payment terms
+  when no X-PAYMENT header is present. The 402 lists TWO rails:
+  Solana USDC (payTo = owner's Solana wallet) and Base USDC
+  (payTo = owner's Base 0x wallet). Same price: $0.002 per query.
 * Same request with a valid X-PAYMENT header -> the payment is verified
   (facilitator verify — no funds move), the live price is fetched, and
   only then is the payment settled through the PayAI x402 facilitator
-  (which supports Solana mainnet on x402 v1). Fetch-before-settle:
-  a buyer must never pay and then get a 502 because the price feed
-  failed (that bug cost two real 0.002 USDC payments on 2026-12-12).
-  Prices are cached briefly (45 s) and CoinGecko falls back to Binance
-  so the feed survives a 429.
+  (which supports Solana mainnet AND Base mainnet on x402 v1).
+  Fetch-before-settle: a buyer must never pay and then get a 502 because
+  the price feed failed (that bug cost two real 0.002 USDC payments on
+  2026-12-12). Prices are cached briefly (45 s) and CoinGecko falls back
+  to Binance so the feed survives a 429.
+* The 402 accepts entries carry Bazaar discovery info in the v1
+  `outputSchema` field, so a Bazaar-enabled facilitator can catalog the
+  endpoint when a payment carrying it settles. Declaring it catalogs
+  nothing by itself.
 * GET /openapi.json and GET /.well-known/x402 serve machine-readable
   discovery documents (required by x402 catalogs such as x402scan).
 * --direct mode: instead of the facilitator, verify a submitted Solana
   transaction signature directly against the public Solana RPC
-  (getTransaction, jsonParsed). Fallback / testing path only.
+  (getTransaction, jsonParsed). Fallback / testing path only, Solana only.
 * Direct payments are also accepted in facilitator mode when the payload
   has {"scheme": "direct", "signature": "..."} — and, as a manual-test
   convenience, as a query parameter:
@@ -74,10 +80,33 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 PAY_TO = "wSUN3w2Jj4daKDtejoS9Xj5z81HeoWZznJvEFeJhkVu"  # owner's Solana wallet
 USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"  # USDC on Solana
 NETWORK = "solana"  # x402 v1 network id for Solana mainnet
-FACILITATOR_URL = "https://facilitator.payai.network"  # settles v1 exact on solana
+FACILITATOR_URL = "https://facilitator.payai.network"  # settles v1 exact on solana AND base
 # Fee payer published by the PayAI facilitator's /supported endpoint
 # (checked 2026-12-12). Re-read /supported at deploy time; it can rotate.
 FEE_PAYER = "CjNFTjvBhbJJd2B5ePPMHRLx1ELZpa8dwQgGL727eKww"
+
+# --- Base rail (EVM) — added 2026-12-12 ---
+BASE_PAY_TO = "0x5101fcdb7f9b13674b582a0ea622652783121873"  # owner's Base (EVM) wallet
+BASE_USDC = "0x833589fCD6eDb6E08f4c7C32D4f71b54bd029029"  # USDC on Base (6 decimals)
+BASE_NETWORK = "base"  # x402 v1 network id for Base mainnet
+# PayAI settles v1 exact on "base" too — checked live 2026-12-12, its
+# /supported lists v1 exact on "base" and v2 exact on "eip155:8453", and
+# "bazaar" in its extensions. The same facilitator URL serves both rails.
+# The Coinbase CDP facilitator (https://x402.org/facilitator) does NOT
+# settle Base mainnet — checked live 2026-12-12, its /supported lists
+# Base only as base-sepolia (v1) and eip155:84532 (v2). It is NOT used
+# for either rail; that gap is documented in SPEC.md §2.
+
+# Bazaar discovery metadata (x402 Bazaar extension, @x402/extensions/bazaar).
+# x402 v1 carries discovery info in PaymentRequirements.outputSchema (v2
+# uses extensions.bazaar; the SDKs convert between them). Cataloging only
+# happens when a paying client echoes the extension and a payment settles
+# through a Bazaar-enabled facilitator (PayAI lists "bazaar" in its
+# /supported extensions) — declaring it here catalogs nothing by itself.
+# serviceName/tags are published in /.well-known/x402 (v1 has no sanctioned
+# place for them inside the 402 body itself).
+BAZAAR_SERVICE_NAME = "AgentPay Markets"  # <= 32 printable ASCII chars
+BAZAAR_TAGS = ["crypto", "stocks", "memecoin", "market-data", "x402"]  # <= 5 tags
 
 SOLANA_RPCS = [
     "https://api.mainnet-beta.solana.com",  # public, no key — rate-limited (429) under load
@@ -167,8 +196,68 @@ _load_settled()
 # Helpers
 # --------------------------------------------------------------------------
 
-def payment_requirements(resource_url: str) -> dict:
-    """The single x402 v1 'accepts' entry for this endpoint (Solana USDC)."""
+def bazaar_output_schema(symbol: str) -> dict:
+    """Discovery info for the Bazaar extension, in the x402 v1 format.
+
+    v1 carries Bazaar discovery data in PaymentRequirements.outputSchema
+    (v2 puts it in extensions.bazaar; the SDKs convert between them).
+    The client echoes this into the payment payload; a Bazaar-enabled
+    facilitator catalogs the resource when a payment carrying it settles.
+    The example price below is the real mainnet test result of
+    2026-12-12 (BTC 47,658 $) — an example, not a live quote.
+    """
+    return {
+        "input": {
+            "type": "http",
+            "method": "GET",
+            "queryParams": {"symbol": symbol},
+        },
+        "output": {
+            "type": "json",
+            "schema": {
+                "type": "object",
+                "properties": {
+                    "symbol": {"type": "string"},
+                    "price_usd": {"type": "number"},
+                    "change_24h_pct": {"type": "number"},
+                    "source": {"type": "string", "enum": ["coingecko", "binance"]},
+                    "fetched_at": {"type": "integer"},
+                    "payment": {
+                        "type": "object",
+                        "properties": {
+                            "amount_usdc": {"type": "number"},
+                            "settled_tx": {"type": "string"},
+                            "network": {"type": "string"},
+                        },
+                    },
+                },
+            },
+            "example": {
+                "symbol": symbol,
+                "price_usd": 47658,
+                "change_24h_pct": 1.87,
+                "source": "coingecko",
+                "fetched_at": 1797073754,
+                "payment": {
+                    "amount_usdc": 0.002,
+                    "settled_tx": "<transaction signature>",
+                    "network": "solana",
+                },
+            },
+        },
+    }
+
+
+def _symbol_from_resource(resource_url: str) -> str:
+    try:
+        return (urllib.parse.parse_qs(urllib.parse.urlparse(resource_url).query)
+                .get("symbol") or ["BTC"])[0].upper()
+    except Exception:
+        return "BTC"
+
+
+def payment_requirements_solana(resource_url: str) -> dict:
+    """The x402 v1 'accepts' entry for this endpoint (Solana USDC)."""
     return {
         "scheme": "exact",
         "network": NETWORK,
@@ -184,14 +273,57 @@ def payment_requirements(resource_url: str) -> dict:
             "version": "2",
             "feePayer": FEE_PAYER,
         },
+        "outputSchema": bazaar_output_schema(_symbol_from_resource(resource_url)),
     }
+
+
+def payment_requirements_base(resource_url: str) -> dict:
+    """The x402 v1 'accepts' entry for this endpoint (USDC on Base).
+
+    EVM v1 exact: the buyer signs an EIP-3009 transferWithAuthorization
+    of PRICE_BASE_UNITS of Base USDC to BASE_PAY_TO; the facilitator
+    verifies and settles it. Settled by PayAI, which lists v1 exact on
+    "base" in its live /supported (checked 2026-12-12). The Coinbase CDP
+    facilitator does NOT settle Base mainnet (base-sepolia only), so it
+    is not used for this rail. extra.name is exactly "USD Coin": PayAPI
+    Market requires that string on Base USDC.
+    """
+    return {
+        "scheme": "exact",
+        "network": BASE_NETWORK,
+        "maxAmountRequired": str(PRICE_BASE_UNITS),
+        "resource": resource_url,
+        "description": "Live crypto price in USD — AgentPay Markets",
+        "mimeType": "application/json",
+        "payTo": BASE_PAY_TO,
+        "maxTimeoutSeconds": 60,
+        "asset": BASE_USDC,
+        "extra": {
+            "name": "USD Coin",
+            "version": "2",
+        },
+        "outputSchema": bazaar_output_schema(_symbol_from_resource(resource_url)),
+    }
+
+
+def payment_requirements(resource_url: str) -> dict:
+    """Backwards-compatible alias: the Solana accepts entry."""
+    return payment_requirements_solana(resource_url)
+
+
+def payment_requirements_all(resource_url: str) -> list:
+    """Both rails, in the order offered to buyers: Solana first, Base second."""
+    return [
+        payment_requirements_solana(resource_url),
+        payment_requirements_base(resource_url),
+    ]
 
 
 def payment_required_response(resource_url: str) -> tuple[int, dict]:
     return 402, {
         "x402Version": 1,
         "error": "Payment required",
-        "accepts": [payment_requirements(resource_url)],
+        "accepts": payment_requirements_all(resource_url),
     }
 
 
@@ -473,11 +605,13 @@ def openapi_document(host: str) -> dict:
             "title": "AgentPay Markets — x402 live market data",
             "version": "0.2.0",
             "description": (
-                "Live crypto prices in USD, paid per query in USDC on Solana "
-                "via x402 v1. GET /v1/crypto/price without payment returns "
-                "HTTP 402 with the payment terms; repeat the request with an "
-                "X-PAYMENT header carrying the signed payment to receive the "
-                "price. Price: $0.002 USDC per query."
+                "Live crypto prices in USD, paid per query in USDC via "
+                "x402 v1 — two rails: Solana (payTo = owner's Solana "
+                "wallet) and Base (payTo = owner's Base 0x wallet). "
+                "GET /v1/crypto/price without payment returns HTTP 402 "
+                "with the payment terms for both rails; repeat the request "
+                "with an X-PAYMENT header carrying the signed payment to "
+                "receive the price. Price: $0.002 USDC per query, either rail."
             ),
         },
         "servers": [{"url": base}],
@@ -515,7 +649,7 @@ def openapi_document(host: str) -> dict:
                         },
                         "400": {"description": "Unknown symbol — no price is invented."},
                         "402": {
-                            "description": "Payment required — x402 v1 accepts entry (Solana USDC).",
+                            "description": "Payment required — x402 v1 accepts entries (Solana USDC and Base USDC).",
                             "content": {
                                 "application/json": {
                                     "schema": {"$ref": "#/components/schemas/PaymentRequired"}
@@ -603,33 +737,66 @@ def x402_discovery_document(host: str) -> dict:
 
     Lists the one paid resource this origin serves, with the exact
     payment terms from the live 402 response — built by the same
-    payment_requirements() helper, so it cannot drift from the 402.
+    payment_requirements_all() helper, so it cannot drift from the 402.
+    Both rails are listed. The "service" and "extensions.bazaar" blocks
+    publish the Bazaar discovery metadata: the endpoint is discoverable,
+    but cataloging only happens when a payment carrying the extension
+    settles through a Bazaar-enabled facilitator (PayAI lists "bazaar"
+    in its /supported extensions).
     """
     resource_url = f"https://{host}/v1/crypto/price?symbol=BTC"
-    accepts = payment_requirements(resource_url)
+    accepts = payment_requirements_all(resource_url)
     return {
         "x402Version": 1,
         "name": "AgentPay Markets",
         "description": (
-            "Live crypto prices in USD, paid per query in USDC on Solana "
-            "via x402 v1."
+            "Live crypto prices in USD, paid per query in USDC via x402 v1 — "
+            "two rails: Solana and Base."
         ),
         "resource": resource_url,
-        "accepts": [accepts],
-        "accepted": [accepts],
-        "networks": [NETWORK],
+        "accepts": accepts,
+        "accepted": accepts,
+        "networks": [NETWORK, BASE_NETWORK],
+        "rails": [
+            {
+                "network": NETWORK,
+                "scheme": "exact",
+                "asset": USDC_MINT,
+                "payTo": PAY_TO,
+                "price_usdc": PRICE_BASE_UNITS / 1_000_000,
+                "facilitator": FACILITATOR_URL,
+            },
+            {
+                "network": BASE_NETWORK,
+                "scheme": "exact",
+                "asset": BASE_USDC,
+                "payTo": BASE_PAY_TO,
+                "price_usdc": PRICE_BASE_UNITS / 1_000_000,
+                "facilitator": FACILITATOR_URL,
+            },
+        ],
         "scheme": "exact",
         "asset": USDC_MINT,
         "payTo": PAY_TO,
         "price_usdc": PRICE_BASE_UNITS / 1_000_000,
         "maxAmountRequired": str(PRICE_BASE_UNITS),
+        "service": {
+            "name": BAZAAR_SERVICE_NAME,
+            "tags": BAZAAR_TAGS,
+        },
+        "extensions": {
+            "bazaar": {
+                "discoverable": True,
+                "info": bazaar_output_schema("BTC"),
+            }
+        },
         "endpoints": [
             {
                 "method": "GET",
                 "resource": resource_url,
                 "description": "Live crypto price in USD — AgentPay Markets",
                 "price_usdc": PRICE_BASE_UNITS / 1_000_000,
-                "accepts": [accepts],
+                "accepts": accepts,
             }
         ],
         "documentation": f"https://{host}/openapi.json",
@@ -668,6 +835,14 @@ class Handler(BaseHTTPRequestHandler):
                 "price_usdc": PRICE_BASE_UNITS / 1_000_000,
                 "facilitator": FACILITATOR_URL,
                 "mode": "direct" if self.direct_mode else "facilitator",
+                "networks": [NETWORK, BASE_NETWORK],
+                "base": {
+                    "network": BASE_NETWORK,
+                    "asset": "USDC",
+                    "assetAddress": BASE_USDC,
+                    "payTo": BASE_PAY_TO,
+                    "facilitator": FACILITATOR_URL,
+                },
             })
             return
 
@@ -694,7 +869,11 @@ class Handler(BaseHTTPRequestHandler):
 
         # Stable resource URL: symbol only, never the payment signature.
         resource_url = f"http://{host}{parsed.path}?symbol={symbol}"
-        requirements = payment_requirements(resource_url)
+        all_requirements = payment_requirements_all(resource_url)
+        # The Solana entry, used for direct (Solana-only) verification.
+        # Facilitator payments use the entry matching the payload's network
+        # ("solana" or "base") — picked below, at verify/settle time.
+        requirements = all_requirements[0]
 
         # --- Collect a payment, if one was supplied. ---
         payment_payload = None
@@ -727,6 +906,10 @@ class Handler(BaseHTTPRequestHandler):
             # Direct payloads ({"scheme": "direct", "signature": ...}) are
             # verified on-chain in any mode; anything else goes to the
             # facilitator, unless the server runs in --direct mode.
+            # Direct verification is Solana-only: there is no direct
+            # on-chain path for Base (its payments go through the
+            # facilitator, which settles v1 exact on "base").
+            active_requirements = requirements
             if payment_payload.get("scheme") == "direct" or self.direct_mode:
                 signature = payment_payload.get("signature") or ""
                 ok, error = verify_direct_on_chain(signature, requirements)
@@ -737,7 +920,20 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 is_direct = True
             else:
-                ok, error = verify_via_facilitator(payment_payload, requirements)
+                # Route the payment to the rail its payload names.
+                # The v1 payload carries "network": "solana" or "base".
+                network = str(payment_payload.get("network") or "").lower()
+                matched = next(
+                    (r for r in all_requirements if r["network"] == network),
+                    None,
+                )
+                if matched is None:
+                    status, body = payment_required_response(resource_url)
+                    body["error"] = "Payment required (unsupported payment network)"
+                    self._send(status, body)
+                    return
+                active_requirements = matched
+                ok, error = verify_via_facilitator(payment_payload, matched)
                 if not ok:
                     status, body = payment_required_response(resource_url)
                     body["error"] = f"Payment required ({error})"
@@ -767,7 +963,7 @@ class Handler(BaseHTTPRequestHandler):
                            "network": NETWORK}
             else:
                 ok, receipt, error = settle_via_facilitator(
-                    payment_payload, requirements
+                    payment_payload, active_requirements
                 )
                 if not ok:
                     status, body = payment_required_response(resource_url)
@@ -793,18 +989,19 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="AgentPay Markets x402 server (Solana USDC)")
+    parser = argparse.ArgumentParser(description="AgentPay Markets x402 server (Solana USDC + Base USDC)")
     parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "4021")))
     parser.add_argument("--host", default=os.environ.get("HOST", "127.0.0.1"))
     parser.add_argument("--direct", action="store_true",
-                        help="verify tx signatures directly via Solana RPC instead of the facilitator")
+                        help="verify Solana tx signatures directly via Solana RPC instead of the facilitator (Solana rail only)")
     args = parser.parse_args()
     Handler.direct_mode = args.direct
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     print(f"AgentPay Markets x402 server on http://{args.host}:{args.port}")
     print(f"  payTo (Solana USDC): {PAY_TO}")
-    print(f"  price per query: ${PRICE_BASE_UNITS / 1_000_000:.3f} USDC")
-    print(f"  mode: {'direct on-chain verification' if args.direct else 'facilitator ' + FACILITATOR_URL}")
+    print(f"  payTo (Base USDC): {BASE_PAY_TO}")
+    print(f"  price per query: ${PRICE_BASE_UNITS / 1_000_000:.3f} USDC (either rail)")
+    print(f"  mode: {'direct on-chain verification (Solana only)' if args.direct else 'facilitator ' + FACILITATOR_URL}")
     print("  WARNING: reference implementation only — not deployed, no TLS.")
     print("  Replay protection is persisted in settled.json next to this file.")
     try:
